@@ -89,6 +89,7 @@ files = [
     "tests/pipeline/recorded/08_assessment.json",
     "tests/pipeline/recorded/09_assessment.json",
     "tests/pipeline/recorded/10_concept_note.json",
+    "tests/pipeline/recorded/11_baseline_digest.json",
 ]
 
 [[fixtures]]
