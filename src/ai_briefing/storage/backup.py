@@ -12,9 +12,12 @@ and kept for two weeks would otherwise hold article text for two weeks after the
 database had purged it. So a snapshot has a stated lifetime, and it is written without
 any article text or model request whose retention ends inside that lifetime: the
 retention purge is applied to the copy as it will stand on its last day. The copy is
-then rebuilt, so the removed text is not left in unused pages of the file. Snapshots
-older than the lifetime are removed. Whoever copies a snapshot elsewhere must delete
-that copy on the same schedule.
+then rebuilt, so the removed text is not left in unused pages of the file.
+
+The day a snapshot expires is fixed when it is made and is part of its file name. A
+snapshot is removed once that day has come, whatever lifetime a later run is given: a
+longer setting never extends a snapshot that was written for a shorter one. Whoever
+copies a snapshot elsewhere must delete that copy by the date in its name.
 
 A snapshot is one ordinary file: it is switched out of WAL mode before it is closed, so
 there is no ``-wal`` or ``-shm`` file to copy with it, and it can be read from a
@@ -46,9 +49,11 @@ PREFIX = "ai_briefing-"
 SUFFIX = ".sqlite3"
 STAMP = "%Y%m%dT%H%M%SZ"
 # Only files with exactly this shape were written by this command, and only they are
-# ever removed by it.
-SNAPSHOT_NAME = re.compile(r"ai_briefing-(\d{8}T\d{6}Z)\.sqlite3")
-DEFAULT_KEEP_DAYS = 14
+# ever removed by it. The name says when the snapshot was taken and when it expires.
+SNAPSHOT_NAME = re.compile(r"ai_briefing-(\d{8}T\d{6}Z)-until-(\d{8}T\d{6}Z)\.sqlite3")
+# Expired snapshots are removed by the next run, which is at most about a day later.
+# Text that would expire in that gap is left out as well.
+GRACE = timedelta(days=1)
 _CHUNK = 1 << 20
 
 
@@ -66,17 +71,19 @@ class Snapshot:
     withheld: Mapping[str, int] = field(default_factory=dict, compare=False)
 
 
-def snapshot_name(now: datetime) -> str:
-    return f"{PREFIX}{now.astimezone(UTC).strftime(STAMP)}{SUFFIX}"
+def snapshot_name(now: datetime, keep_for: timedelta) -> str:
+    taken, expires = now.astimezone(UTC), (now + keep_for).astimezone(UTC)
+    return f"{PREFIX}{taken.strftime(STAMP)}-until-{expires.strftime(STAMP)}{SUFFIX}"
 
 
-def taken_at(name: str) -> datetime | None:
-    """When a snapshot was taken, from its name; ``None`` if the name is not one of ours."""
+def expires_at(name: str) -> datetime | None:
+    """When a snapshot expires, from its name; ``None`` if the name is not one of ours."""
     match = SNAPSHOT_NAME.fullmatch(name)
     if match is None:
         return None
     try:
-        return datetime.strptime(match.group(1), STAMP).replace(tzinfo=UTC)
+        datetime.strptime(match.group(1), STAMP)
+        return datetime.strptime(match.group(2), STAMP).replace(tzinfo=UTC)
     except ValueError:
         return None
 
@@ -161,9 +168,11 @@ def snapshot(
 ) -> Snapshot:
     """Write a checked snapshot of ``database`` into ``directory`` and return it.
 
-    ``keep_for`` is how long the snapshot may exist, here or anywhere it is copied. Text
-    whose retention ends before then is left out. The caller holds the job lock. If
-    anything fails, no file is left behind and :class:`BackupError` is raised.
+    ``keep_for`` is how long the snapshot may exist, here or anywhere it is copied; its
+    expiry goes into its name. Text whose retention ends before then, or within the day
+    it can take for an expired snapshot to be removed, is left out. The caller holds the
+    job lock. If anything fails, no file is left behind and :class:`BackupError` is
+    raised.
     """
     if keep_for < timedelta(days=1):
         raise BackupError("a snapshot is kept for at least one day")
@@ -175,13 +184,13 @@ def snapshot(
         raise BackupError(f"{directory} cannot be created: {type(error).__name__}") from error
     if directory.resolve() == database.resolve().parent:
         raise BackupError("the snapshot directory must not be the database's own directory")
-    target = directory / snapshot_name(now)
+    target = directory / snapshot_name(now, keep_for)
     copied = directory / f".{target.name}.{os.getpid()}.copy.tmp"
     temporary = directory / f".{target.name}.{os.getpid()}.tmp"
     try:
         with _read_only(database) as source, closing(sqlite3.connect(copied)) as copy:
             source.backup(copy)
-        withheld = _withhold(copied, temporary, catalogue, now + keep_for)
+        withheld = _withhold(copied, temporary, catalogue, now + keep_for + GRACE)
         with open(temporary, "r+b") as handle:
             os.fsync(handle.fileno())
         verify(temporary, expected_revision)
@@ -196,13 +205,14 @@ def snapshot(
     return Snapshot(checked.path, checked.size, checked.sha256, checked.revision, withheld)
 
 
-def prune(directory: Path, now: datetime, keep_for: timedelta) -> list[Path]:
-    """Remove the snapshots this command wrote that are older than ``keep_for``, and
-    return the ones removed. Any other file in the directory is left alone."""
+def prune(directory: Path, now: datetime) -> list[Path]:
+    """Remove the snapshots this command wrote whose own expiry has come, and return the
+    ones removed. Each snapshot is judged by the expiry in its name, never by the
+    lifetime of the run doing the removing. Any other file is left alone."""
     removed = []
     for path in sorted(directory.iterdir()):
-        taken = taken_at(path.name)
-        if taken is not None and path.is_file() and now - taken > keep_for:
+        expires = expires_at(path.name)
+        if expires is not None and path.is_file() and now >= expires:
             path.unlink()
             removed.append(path)
     return removed

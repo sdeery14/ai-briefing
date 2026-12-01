@@ -22,10 +22,12 @@ A snapshot holds stored article text and the model requests that quoted it, for 
 
 The database purges text when its retention ends. A copy made earlier would still hold it. So every snapshot has a **lifetime**, 14 days unless you say otherwise, and two rules keep a snapshot from ever holding text past its retention:
 
-1. **A snapshot is written without any text that would expire during its lifetime.** Article text and model requests whose retention ends within the next 14 days are left out of the copy. The live database keeps them until their own deadline.
-2. **A snapshot is deleted when its lifetime ends.** The command removes its own snapshots older than 14 days each time it runs.
+1. **A snapshot is written without any text that would expire during its lifetime.** Article text and model requests whose retention ends within the next 14 days, plus one day's margin, are left out of the copy. The live database keeps them until their own deadline.
+2. **A snapshot is deleted when its lifetime ends.** The expiry is fixed when the snapshot is made and is part of its file name. Each time the command runs it removes its own snapshots whose expiry has come. A later run with a longer lifetime never extends an earlier snapshot.
 
-**You must apply rule 2 wherever you copy a snapshot.** The command cannot reach the off-device destination. Set a 14-day expiry there (a lifecycle rule on a bucket, or a dated clean-up on another machine). If the destination keeps copies longer than the lifetime the snapshot was made with, it holds text past its retention.
+**You must apply rule 2 wherever you copy a snapshot.** The command cannot reach the off-device destination. Delete each copy there by the expiry in its name: a lifecycle rule on a bucket set to the lifetime you use, or a dated clean-up on another machine. A copy kept past the expiry in its name holds text past its retention.
+
+The one-day margin in rule 1 is there because an expired snapshot is removed by the next nightly run, not at the instant it expires. If the nightly run stops, expired snapshots stay until it runs again; `ls` on the snapshot directory shows each one's expiry.
 
 What this costs: after a restore, article text that was within 14 days of expiry is gone. Its hash, the document's metadata, the stored quotations and every assessment remain, exactly as after the ordinary purge.
 
@@ -47,11 +49,11 @@ What it does:
 2. Copies a consistent view of the database with SQLite's online backup. This is safe in WAL mode and while something is reading.
 3. Removes from the copy the text that would expire during the snapshot's lifetime, and rebuilds the file so that text is not left in unused pages.
 4. Checks the copy: `PRAGMA integrity_check`, and that it is at this version's schema revision.
-5. Only then renames it into place as `ai_briefing-<UTC time>.sqlite3`. A failed backup leaves nothing behind.
-6. Removes the snapshots it wrote in that directory that are older than the lifetime. It never removes any other file.
+5. Only then renames it into place as `ai_briefing-<taken>-until-<expires>.sqlite3`, both times in UTC. A failed backup leaves nothing behind.
+6. Removes the snapshots it wrote in that directory whose own expiry has come. It never removes any other file.
 7. Prints one line of JSON: the snapshot's path, size, SHA-256, schema revision, the lifetime in days, how much was left out, and the names it removed.
 
-`--keep-days N` sets the lifetime (default 14). A shorter lifetime leaves less out of each snapshot and gives fewer nights to go back to. Use the same number at the off-device destination.
+`--keep-days N` sets the lifetime of the snapshot being made (default 14). A shorter lifetime leaves less out of each snapshot and gives fewer nights to go back to. Changing it affects new snapshots only.
 
 The snapshot needs free space in the snapshot directory of about twice the database's size while it is being written.
 
@@ -62,7 +64,7 @@ The snapshot directory must not be the database's own directory, and should be o
 To check any snapshot later, wherever it is:
 
 ```sh
-ai-briefing backup verify /path/to/ai_briefing-20261201T031500Z.sqlite3
+ai-briefing backup verify /path/to/ai_briefing-20261201T031500Z-until-20261215T031500Z.sqlite3
 ```
 
 It exits 0 and prints the same facts if the file is whole and at this version's schema, and exits 1 with the reason if not. It never changes the file.
@@ -78,7 +80,7 @@ Encrypt first. With [age](https://github.com/FiloSottile/age), encrypting to a p
 age-keygen -o ai-briefing-backup.key        # prints the public key, "age1..."
 
 # Nightly, on the Pi, after the snapshot:
-snapshot=/srv/ai-briefing/backup/ai_briefing-20261201T031500Z.sqlite3
+snapshot=/srv/ai-briefing/backup/ai_briefing-20261201T031500Z-until-20261215T031500Z.sqlite3
 age -r "age1...the public key..." -o "$snapshot.age" "$snapshot"
 ```
 
@@ -94,7 +96,7 @@ rclone copy --include "*.age" /srv/ai-briefing/backup remote:bucket/ai-briefing
 
 These are examples. Check each tool's own documentation for your versions.
 
-**Set the destination to delete each copy when the snapshot's lifetime ends** (14 days by default): a lifecycle rule on a bucket, or a dated clean-up on the other machine. This is required, not housekeeping; see "What a snapshot contains". Remove local `.age` files once they are copied: the backup command removes only its own `.sqlite3` snapshots.
+**Set the destination to delete each copy by the expiry in its name** (14 days after it was taken, by default): a lifecycle rule on a bucket, or a dated clean-up on the other machine. This is required, not housekeeping; see "What a snapshot contains". Remove local `.age` files once they are copied: the backup command removes only its own `.sqlite3` snapshots.
 
 Schedule the snapshot and the copy nightly, at a time when no job runs. The deployment guide gives the timer unit.
 
@@ -106,13 +108,13 @@ Restoring is a procedure, not a command, on purpose: nothing in `ai-briefing` ev
 2. **Fetch the snapshot** from the off-device destination and decrypt it:
 
    ```sh
-   age -d -i ai-briefing-backup.key -o ai_briefing-20261201T031500Z.sqlite3 ai_briefing-20261201T031500Z.sqlite3.age
+   age -d -i ai-briefing-backup.key -o ai_briefing-20261201T031500Z-until-20261215T031500Z.sqlite3 ai_briefing-20261201T031500Z-until-20261215T031500Z.sqlite3.age
    ```
 
 3. **Check it:**
 
    ```sh
-   ai-briefing backup verify ai_briefing-20261201T031500Z.sqlite3
+   ai-briefing backup verify ai_briefing-20261201T031500Z-until-20261215T031500Z.sqlite3
    ```
 
    If it reports another schema revision, the snapshot was made by a different version. Restore it with that version, then upgrade with `ai-briefing db upgrade`.
@@ -121,7 +123,7 @@ Restoring is a procedure, not a command, on purpose: nothing in `ai-briefing` ev
 
    ```sh
    mkdir /srv/ai-briefing/data-restored
-   cp ai_briefing-20261201T031500Z.sqlite3 /srv/ai-briefing/data-restored/ai_briefing.sqlite3
+   cp ai_briefing-20261201T031500Z-until-20261215T031500Z.sqlite3 /srv/ai-briefing/data-restored/ai_briefing.sqlite3
    ```
 
 5. **Run `doctor`** against it:

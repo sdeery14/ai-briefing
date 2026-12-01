@@ -142,8 +142,8 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="N",
         type=int,
         default=14,
-        help="how long a snapshot may be kept (default: 14). Text whose retention ends "
-        "within N days is left out of it, and snapshots older than N days are removed",
+        help="how long this snapshot may be kept (default: 14). Text whose retention ends "
+        "within that time is left out of it. Every snapshot is removed on its own expiry",
     )
     backup.add_argument("--database", help=DATABASE_HELP)
     backup_commands = backup.add_subparsers(dest="backup_command", metavar="action")
@@ -643,7 +643,7 @@ def _backup(database: str | None, directory: str | None, keep_days: int) -> int:
                 keep_for=keep_for,
                 expected_revision=storage.head_revision(),
             )
-            removed = prune(Path(directory), now, keep_for)
+            removed = prune(Path(directory), now)
     except (BackupError, CatalogueError, LockHeld, storage.StorageError, OSError) as error:
         return _fail(error)
     summary = {

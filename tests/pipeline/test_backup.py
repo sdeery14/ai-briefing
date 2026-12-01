@@ -94,12 +94,12 @@ def files(directory: Path) -> list[str]:
 
 def test_a_snapshot_is_one_checked_file_named_for_its_time(a_day: Path, tmp_path: Path) -> None:
     made = snap(a_day, tmp_path / "backups")
-    assert made.path.name == "ai_briefing-20261119T111500Z.sqlite3"
+    assert made.path.name == "ai_briefing-20261119T111500Z-until-20261203T111500Z.sqlite3"
     assert files(tmp_path / "backups") == [made.path.name]  # no journal, no temporary file
     assert made.size == made.path.stat().st_size > 0
     assert made.sha256 == hashlib.sha256(made.path.read_bytes()).hexdigest()
     assert made.revision == HEAD
-    assert backup.taken_at(made.path.name) == NOW
+    assert backup.expires_at(made.path.name) == NOW + FORTNIGHT
 
 
 def test_a_snapshot_restores_to_the_same_content(a_day: Path, tmp_path: Path) -> None:
@@ -172,7 +172,7 @@ def test_text_that_would_expire_while_the_snapshot_is_kept_is_left_out(
     a_day: Path, tmp_path: Path
 ) -> None:
     # The vendor's text is kept 90 days. On day 80 it has 10 days left, and a snapshot
-    # kept for 14 days would outlive it by 4. So the snapshot is written without it.
+    # kept for 14 days would outlive it. So the snapshot is written without it.
     made = snap(a_day, tmp_path / "backups", now=NOW + 80 * DAYS)
     assert made.withheld["bodies_withheld"] == 1
     assert made.withheld["requests_withheld"] >= 1
@@ -186,7 +186,8 @@ def test_text_that_would_expire_while_the_snapshot_is_kept_is_left_out(
 
 
 def test_text_with_longer_left_than_the_snapshot_is_kept_in_it(a_day: Path, tmp_path: Path) -> None:
-    # On day 70 the text has 20 days left: more than the snapshot's 14.
+    # On day 70 the text has 20 days left: more than the snapshot's 14, and the day it
+    # can take for an expired snapshot to be removed.
     made = snap(a_day, tmp_path / "backups", now=NOW + 70 * DAYS)
     assert made.withheld == {"bodies_withheld": 0, "requests_withheld": 0}
     assert len(held_text(restore(made.path, tmp_path / "restored"))) == 1
@@ -328,45 +329,68 @@ def test_verify_refuses_another_schema_revision(a_day: Path, tmp_path: Path) -> 
 # --- removing snapshots past their lifetime ---------------------------------------------------
 
 
-def test_only_this_commands_snapshots_past_their_lifetime_are_removed(
+def test_only_this_commands_snapshots_past_their_own_expiry_are_removed(
     a_day: Path, tmp_path: Path
 ) -> None:
     target = tmp_path / "backups"
     made = [snap(a_day, target, now=NOW + night * DAYS) for night in (0, 1, 10, 15)]
-    others = ["notes.txt", "ai_briefing-latest.sqlite3", "ai_briefing-20261119T111500Z.sqlite3.age"]
-    for name in others:
+    ours_but_not = [
+        "notes.txt",
+        "ai_briefing-latest.sqlite3",
+        "ai_briefing-20261119T111500Z.sqlite3",  # no expiry in its name
+        "ai_briefing-20261119T111500Z-until-20261203T111500Z.sqlite3.age",
+        "ai_briefing-20269999T000000Z-until-20200101T000000Z.sqlite3",  # not a time
+    ]
+    for name in ours_but_not:
         (target / name).write_text("someone else's file", encoding="utf-8")
-    (target / "ai_briefing-20200101T000000Z.sqlite3").mkdir()  # a directory with our name
-    (target / "ai_briefing-20269999T000000Z.sqlite3").write_text("not a time", encoding="utf-8")
-    kept_others = sorted(
-        [
-            *others,
-            "ai_briefing-20200101T000000Z.sqlite3",
-            "ai_briefing-20269999T000000Z.sqlite3",
-        ]
-    )
-    # On night 15, the snapshots from nights 0 and 1 are 15 and 14 days old. Only the
-    # first is past 14 days.
-    removed = backup.prune(target, NOW + 15 * DAYS, FORTNIGHT)
-    assert removed == [made[0].path]
-    assert files(target) == sorted([*(m.path.name for m in made[1:]), *kept_others])
-    assert backup.prune(target, NOW + 15 * DAYS, FORTNIGHT) == []
-    # A week later two more are past it, and the newest is always left.
-    removed = backup.prune(target, NOW + 25 * DAYS, FORTNIGHT)
-    assert removed == [made[1].path, made[2].path]
-    assert files(target) == sorted([made[3].path.name, *kept_others])
+    a_directory = "ai_briefing-20200101T000000Z-until-20200115T000000Z.sqlite3"
+    (target / a_directory).mkdir()
+    others = sorted([*ours_but_not, a_directory])
+    # Kept for 14 days, they expire on nights 14, 15, 24 and 29.
+    assert backup.prune(target, NOW + 13 * DAYS) == []
+    assert backup.prune(target, NOW + 15 * DAYS) == [made[0].path, made[1].path]
+    assert files(target) == sorted([made[2].path.name, made[3].path.name, *others])
+    assert backup.prune(target, NOW + 15 * DAYS) == []
+    assert backup.prune(target, NOW + 25 * DAYS) == [made[2].path]
+    assert files(target) == sorted([made[3].path.name, *others])
+
+
+def test_a_longer_lifetime_later_never_extends_an_earlier_snapshot(
+    a_day: Path, tmp_path: Path
+) -> None:
+    # A snapshot written to be kept for one day left out only what expires within that
+    # day. It must go after a day, however long later snapshots are kept.
+    target = tmp_path / "backups"
+    brief = snap(a_day, target, now=NOW + 86 * DAYS, keep_for=1 * DAYS)
+    assert SECRET_TEXT in brief.path.read_bytes()  # 4 days left: more than it will exist
+    assert backup.expires_at(brief.path.name) == NOW + 87 * DAYS
+    longer = snap(a_day, target, now=NOW + 87 * DAYS)  # the default again
+    assert backup.prune(target, NOW + 87 * DAYS) == [brief.path]
+    assert files(target) == [longer.path.name]
+    assert SECRET_TEXT not in longer.path.read_bytes()
+    # And a shorter lifetime later does not cut short a snapshot made for a longer one.
+    long_lived = snap(a_day, target / "other", now=NOW, keep_for=30 * DAYS)
+    snap(a_day, target / "other", now=NOW + 20 * DAYS, keep_for=1 * DAYS)
+    assert backup.prune(target / "other", NOW + 20 * DAYS) == []
+    assert long_lived.path.is_file()
 
 
 def test_a_snapshot_never_outlives_text_it_holds(a_day: Path, tmp_path: Path) -> None:
-    """The two rules together: whatever night a snapshot is taken, by the time the text's
-    90 days end, either the snapshot has been removed or it never held the text."""
-    target = tmp_path / "backups"
-    expiry = NOW + 90 * DAYS
-    for night in (0, 60, 75, 76, 77, 89):
-        made = snap(a_day, target / str(night), now=NOW + night * DAYS)
-        holds = SECRET_TEXT in made.path.read_bytes()
-        removed = backup.prune(made.path.parent, expiry + timedelta(minutes=1), FORTNIGHT)
-        assert not holds or removed == [made.path], night
+    """The two rules together: whatever night a snapshot is taken and however long it is
+    kept, by the time the text's 90 days end, either the snapshot has been removed or it
+    never held the text. The nightly run that removes it may come up to a day late."""
+    text_expires = NOW + 90 * DAYS
+    for keep_days in (1, 7, 14, 30):
+        for night in (0, 60, 74, 75, 76, 77, 88, 89):
+            target = tmp_path / f"backups-{keep_days}-{night}"
+            made = snap(a_day, target, now=NOW + night * DAYS, keep_for=keep_days * DAYS)
+            if SECRET_TEXT not in made.path.read_bytes():
+                continue
+            expires = backup.expires_at(made.path.name)
+            assert expires is not None
+            assert expires + backup.GRACE < text_expires, (keep_days, night)
+            # The run a day after its expiry, still before the text's deadline, removes it.
+            assert backup.prune(target, expires + backup.GRACE) == [made.path]
 
 
 # --- the commands -----------------------------------------------------------------------------
@@ -442,8 +466,14 @@ def test_the_backup_command_leaves_out_expiring_text_and_removes_old_snapshots(
         assert cli.main(["backup", "--to", str(target), "--keep-days", "7", *host]) == 0
         summaries.append(json.loads(capsys.readouterr().out))
     names = [Path(summary["snapshot"]).name for summary in summaries]
-    # Kept for 7 days: on night 15 the snapshots from nights 0 and 7 are both past it.
-    assert [summary["removed"] for summary in summaries] == [[], [], names[0:2], [names[2]]]
+    # Kept for 7 days, they expire on nights 7, 14, 22 and 92. Each run removes what has
+    # expired by then.
+    assert [summary["removed"] for summary in summaries] == [
+        [],
+        [names[0]],
+        [names[1]],
+        [names[2]],
+    ]
     assert files(target) == [names[3]]
     assert [summary["withheld"]["bodies_withheld"] for summary in summaries] == [0, 0, 0, 1]
     assert summaries[3]["keep_days"] == 7
@@ -519,13 +549,19 @@ def test_the_verify_command(
     assert cli.main(["backup", "verify", str(tmp_path / "absent.sqlite3")]) == 1
 
 
-def test_a_snapshot_name_sorts_by_time_and_is_in_utc() -> None:
+def test_a_snapshot_name_says_when_it_was_taken_and_when_it_expires() -> None:
     local = datetime(2026, 11, 19, 23, 30, tzinfo=UTC).astimezone()
-    assert backup.snapshot_name(local) == "ai_briefing-20261119T233000Z.sqlite3"
-    names = [backup.snapshot_name(NOW + timedelta(hours=h)) for h in (30, 0, 12)]
+    name = backup.snapshot_name(local, 7 * DAYS)
+    assert name == "ai_briefing-20261119T233000Z-until-20261126T233000Z.sqlite3"
+    assert backup.expires_at(name) == datetime(2026, 11, 26, 23, 30, tzinfo=UTC)
+    names = [backup.snapshot_name(NOW + timedelta(hours=h), FORTNIGHT) for h in (30, 0, 12)]
     assert sorted(names) == [names[1], names[2], names[0]]
-    assert backup.taken_at("ai_briefing-20261119T233000Z.sqlite3") == datetime(
-        2026, 11, 19, 23, 30, tzinfo=UTC
-    )
-    for name in ("notes.txt", "ai_briefing-latest.sqlite3", "ai_briefing-20269999T000000Z.sqlite3"):
-        assert backup.taken_at(name) is None
+    for other in (
+        "notes.txt",
+        "ai_briefing-latest.sqlite3",
+        "ai_briefing-20261119T233000Z.sqlite3",
+        "ai_briefing-20261119T233000Z-until-20269999T000000Z.sqlite3",
+        "ai_briefing-20269999T000000Z-until-20261126T233000Z.sqlite3",
+        "x-ai_briefing-20261119T233000Z-until-20261126T233000Z.sqlite3",
+    ):
+        assert backup.expires_at(other) is None
