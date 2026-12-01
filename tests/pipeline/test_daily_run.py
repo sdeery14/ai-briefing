@@ -45,6 +45,11 @@ DAY = date(2026, 11, 19)
 FAKE_KEY = "sk-ant-test-0000-not-a-real-key"
 
 
+def exports(engine: Engine) -> Path:
+    """Where a test day exports: beside its database, as the command does by default."""
+    return Path(str(engine.url.database)).parent / "export"
+
+
 def day(
     engine: Engine,
     config: ModelsConfig,
@@ -67,6 +72,7 @@ def day(
         timezone="UTC",
         application_version="0.0.0",
         configuration_hash=HASH,
+        export_to=exports(engine),
         log=JsonLog(stream, clock=lambda: now),
         clock=lambda: now,
     )
@@ -124,6 +130,7 @@ def test_each_stage_is_a_recorded_job_run(engine: Engine, config: ModelsConfig) 
         ("fetch-bodies", "fetch-bodies:2026-11-19", "succeeded"),
         ("assess", "assess:2026-11-19", "succeeded"),
         ("briefing", "briefing:2026-11-19", "succeeded"),
+        ("export", "export:2026-11-19", "succeeded"),
         ("purge", "purge:2026-11-19", "succeeded"),
     ]
 
@@ -186,7 +193,14 @@ def test_a_stage_that_fails_is_recorded_and_the_later_stages_still_run(
     assert result.ok is False
     assert result.failed == {"screen": "RuntimeError"}
     # The stages after it ran, on what was already in the database.
-    assert set(result.stages) == {"collect", "fetch-bodies", "assess", "briefing", "purge"}
+    assert set(result.stages) == {
+        "collect",
+        "fetch-bodies",
+        "assess",
+        "briefing",
+        "export",
+        "purge",
+    }
     assert result.briefing_status == "empty"
     with engine.connect() as connection:
         failed = connection.execute(
@@ -211,7 +225,9 @@ def test_a_stage_that_fails_is_recorded_and_the_later_stages_still_run(
         "fetch-bodies:2026-11-19:after-failure",
         "assess:2026-11-19:after-failure",
         "briefing:2026-11-19",
-        # The purge depends on no earlier stage, so it is the day's run either way.
+        # The export writes whatever is stored for the day, and the purge depends on no
+        # earlier stage, so each is the day's run either way.
+        "export:2026-11-19",
         "purge:2026-11-19",
     ]
     events = [(line["event"], line.get("stage")) for line in lines]
@@ -241,6 +257,174 @@ def test_a_stage_that_failed_can_be_run_again_the_same_day(
     assert second.briefing_status == "ready"
 
 
+# --- The export, as a stage of the day (issue 2.10) ----------------------------------------------
+
+
+def export_files(engine: Engine) -> dict[str, bytes]:
+    directory = exports(engine)
+    found = sorted(path for path in directory.rglob("*") if path.is_file())
+    return {path.relative_to(directory).as_posix(): path.read_bytes() for path in found}
+
+
+def stored_briefing(engine: Engine) -> dict[str, Any]:
+    from ai_briefing.briefings.compose import latest_briefing
+    from ai_briefing.domain.enums import BriefingVariant
+
+    with engine.connect() as connection:
+        briefing = latest_briefing(connection, DAY, BriefingVariant.PIPELINE)
+    assert briefing is not None
+    return dict(briefing.document())
+
+
+def test_one_run_writes_the_export_a_consumer_reads(engine: Engine, config: ModelsConfig) -> None:
+    from ai_briefing.briefings.contract import contract_validator, load_schema
+
+    result, _ = day(engine, config)
+    assert result.stages["export"] == {"exported": 1, "version": 1}
+    files = export_files(engine)
+    assert set(files) == {"latest.json", "archive/b-2026-11-19-1.json"}
+    assert files["latest.json"] == files["archive/b-2026-11-19-1.json"]
+    # It is the day's stored briefing, and it follows the contract a consumer checks.
+    latest = json.loads(files["latest.json"])
+    assert latest == stored_briefing(engine)
+    assert (latest["local_date"], latest["status"]) == ("2026-11-19", "ready")
+    validator = contract_validator(load_schema("daily_briefing.v1"))
+    assert list(validator.iter_errors(latest)) == []
+
+
+def test_a_second_run_changes_neither_export_file(engine: Engine, config: ModelsConfig) -> None:
+    day(engine, config)
+    before = export_files(engine)
+    modified = {name: (exports(engine) / name).stat().st_mtime_ns for name in before}
+    again, _ = day(engine, config)
+    assert again.stages["export"] == {"exported": 0, "version": 1}
+    assert "export" in again.skipped
+    assert export_files(engine) == before
+    assert {name: (exports(engine) / name).stat().st_mtime_ns for name in before} == modified
+    with engine.connect() as connection:
+        runs = connection.execute(
+            select(func.count())
+            .select_from(schema.job_runs)
+            .where(schema.job_runs.c.job == "export")
+        ).scalar_one()
+    assert runs == 1
+
+
+def test_a_new_version_composed_later_in_the_day_is_exported(
+    engine: Engine, config: ModelsConfig
+) -> None:
+    def broken(request: ModelRequest) -> ModelResponse:
+        raise RuntimeError("down")
+
+    first, _ = day(engine, config, ScriptedBackend(broken))
+    assert first.briefing_status == "empty"
+    assert json.loads(export_files(engine)["latest.json"])["status"] == "empty"
+    second, _ = day(engine, config)
+    assert second.stages["export"] == {"exported": 1, "version": 2}
+    files = export_files(engine)
+    assert json.loads(files["latest.json"])["status"] == "ready"
+    assert json.loads(files["latest.json"]) == stored_briefing(engine)
+    # The earlier version stays in the archive.
+    assert set(files) == {
+        "latest.json",
+        "archive/b-2026-11-19-1.json",
+        "archive/b-2026-11-19-2.json",
+    }
+
+
+def test_a_failed_export_is_a_failed_stage_and_leaves_the_earlier_file_whole(
+    engine: Engine, config: ModelsConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ai_briefing.runtime import daily
+
+    yesterday = b'{"an earlier": "export"}\n'
+    exports(engine).mkdir(parents=True)
+    (exports(engine) / "latest.json").write_bytes(yesterday)
+
+    def full_disk(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError(f"no space left while writing {SOUND}")
+
+    monkeypatch.setattr(daily, "export", full_disk)
+    result, lines = day(engine, config)
+    assert result.ok is False
+    assert result.failed == {"export": "OSError"}
+    assert export_files(engine) == {"latest.json": yesterday}
+    # The briefing is stored all the same, and the purge still ran as the day's own.
+    assert result.briefing_id == "b-2026-11-19-1"
+    assert stored_briefing(engine)["status"] == "ready"
+    assert "purge" in result.stages
+    found = {check.name: check for check in doctor.check_last_runs(engine)}
+    assert found["job export"].status == doctor.FAIL
+    assert "(OSError)" in found["job export"].detail
+    assert SOUND not in json.dumps(lines)
+    # Run again with the disk working: the export is made, and nothing else is redone.
+    monkeypatch.undo()
+    again, _ = day(engine, config)
+    assert again.ok is True
+    assert again.stages["export"] == {"exported": 1, "version": 1}
+    assert json.loads(export_files(engine)["latest.json"]) == stored_briefing(engine)
+
+
+def test_a_day_whose_briefing_failed_exports_nothing(
+    engine: Engine, config: ModelsConfig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ai_briefing.briefings.compose import BriefingError
+    from ai_briefing.runtime import daily
+
+    def broken(*_args: Any, **_kwargs: Any) -> None:
+        raise BriefingError("the composed briefing is not valid")
+
+    monkeypatch.setattr(daily, "compose", broken)
+    result, _ = day(engine, config)
+    assert result.failed == {"briefing": "BriefingError"}
+    assert result.stages["export"] == {"exported": 0, "version": 0}
+    assert export_files(engine) == {}
+
+
+def test_the_run_command_exports_and_reports_a_failed_export_in_its_exit_status(
+    cli_day: list[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    from ai_briefing.runtime import daily
+
+    cli.main(["db", "upgrade", *cli_day])
+    capsys.readouterr()
+    from ai_briefing.briefings.export import export as working
+
+    def full_disk(*_args: Any, **_kwargs: Any) -> None:
+        raise OSError("no space left")
+
+    monkeypatch.setattr(daily, "export", full_disk)
+    assert cli.main(["run", "--replay", str(RECORDED), *cli_day]) == 2
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["failed"] == {"export": "OSError"}
+    assert not (tmp_path / "data" / "export").exists()
+    monkeypatch.setattr(daily, "export", working)
+    assert cli.main(["run", "--replay", str(RECORDED), *cli_day]) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["stages"]["export"] == {"exported": 1, "version": 1}
+    latest = json.loads((tmp_path / "data" / "export" / "latest.json").read_text("utf-8"))
+    assert latest["briefing_id"] == summary["briefing_id"] == "b-2026-11-19-1"
+
+
+def test_the_run_command_exports_where_the_export_command_does(
+    cli_day: list[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    elsewhere = tmp_path / "elsewhere"
+    monkeypatch.setenv("AI_BRIEFING_EXPORT_DIR", str(elsewhere))
+    cli.main(["db", "upgrade", *cli_day])
+    assert cli.main(["run", "--replay", str(RECORDED), *cli_day]) == 0
+    by_run = (elsewhere / "latest.json").read_bytes()
+    assert cli.main(["briefing", "export", "--date", "2026-11-19", *cli_day]) == 0
+    assert (elsewhere / "latest.json").read_bytes() == by_run
+    assert not (tmp_path / "data" / "export").exists()
+
+
 # --- Logs -----------------------------------------------------------------------------------------
 
 
@@ -265,12 +449,13 @@ def test_log_lines_are_json_and_hold_no_article_text_model_text_or_key(
         timezone="UTC",
         application_version="0.0.0",
         configuration_hash=HASH,
+        export_to=exports(engine),
         log=JsonLog(stream),
         clock=lambda: NOW,
     )
     text = stream.getvalue()
     lines = text.splitlines()
-    assert len(lines) == 14  # day.start, a start and an end for each of six stages, day.done
+    assert len(lines) == 16  # day.start, a start and an end for each of seven stages, day.done
     for line in lines:
         record = json.loads(line)
         assert {"ts", "event"} <= set(record)
@@ -459,6 +644,7 @@ def test_doctor_reports_a_healthy_system_after_a_day(engine: Engine, config: Mod
         "job fetch-bodies",
         "job assess",
         "job briefing",
+        "job export",
         "job purge",
         "budget",
     }
