@@ -65,6 +65,8 @@ def accept(data: bytes | None, now: datetime) -> Acceptance:
         content = json.loads(data.decode("utf-8"))
     except ValueError:  # includes a file that is not UTF-8
         return _omit(NOT_JSON, "the file is not JSON")
+    except RecursionError:
+        return _omit(INVALID, "the file is nested too deeply to be a briefing")
     errors = sum(1 for _ in contract_validator(load_schema(CONTRACT)).iter_errors(content))
     if errors:
         # Only the count: an error message can quote the file, which holds source text.

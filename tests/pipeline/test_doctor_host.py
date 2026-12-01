@@ -99,6 +99,14 @@ def test_anything_else_is_left_out_and_the_reason_is_named(data: bytes | None, r
     assert (verdict.outcome, verdict.reason, verdict.render) == ("omit", reason, False)
 
 
+def test_a_file_nested_too_deeply_to_parse_is_invalid_and_not_a_crash() -> None:
+    depth = 100_000
+    nested = b"[" * depth + b"]" * depth
+    assert len(nested) < acceptance.MAX_BYTES
+    verdict = accept(nested, NOW)
+    assert (verdict.outcome, verdict.reason) == ("omit", acceptance.INVALID)
+
+
 def test_a_link_that_is_not_http_makes_the_file_invalid() -> None:
     content = briefing()
     content["stories"][0]["evidence"][0]["url"] = "javascript:alert(1)"
@@ -164,6 +172,51 @@ def test_yesterdays_export_is_reported_as_stale_the_next_morning(tmp_path: Path)
     check = doctor.check_export(directory, NOW + timedelta(days=1))
     assert check.status == doctor.WARN
     assert "is for 2026-11-19, and today is 2026-11-20" in check.detail
+
+
+def test_an_oversized_export_is_refused_without_reading_all_of_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    directory = exported(tmp_path / "export", b" " * (acceptance.MAX_BYTES * 3))
+    asked: list[int] = []
+    real_open = open
+
+    def watching(path: Any, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+        handle = real_open(path, mode, *args, **kwargs)
+        if not str(path).endswith("latest.json"):
+            return handle
+
+        def read(size: int = -1) -> Any:
+            asked.append(size)
+            return handle.read(size)
+
+        return _Reading(handle, read)
+
+    monkeypatch.setattr("builtins.open", watching)
+    check = doctor.check_export(directory, NOW)
+    assert check.status == doctor.FAIL
+    assert check.detail.startswith("too_large: ")
+    assert asked == [acceptance.MAX_BYTES + 1]
+
+
+class _Reading:
+    """A file whose ``read`` is watched; everything else is the file's own."""
+
+    def __init__(self, handle: Any, read: Any) -> None:
+        self._handle, self.read = handle, read
+
+    def __enter__(self) -> _Reading:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self._handle.close()
+
+
+def test_a_deeply_nested_export_is_reported_and_doctor_does_not_crash(tmp_path: Path) -> None:
+    directory = exported(tmp_path / "export", b"[" * 100_000 + b"]" * 100_000)
+    check = doctor.check_export(directory, NOW)
+    assert check.status == doctor.FAIL
+    assert check.detail.startswith("invalid: ")
 
 
 def test_an_export_that_cannot_be_read_fails(tmp_path: Path) -> None:

@@ -161,7 +161,10 @@ def check_export(directory: Path, now: datetime) -> Check:
     """What a consumer would do with the current export file right now (RFC §8.3)."""
     path = directory / LATEST
     try:
-        data: bytes | None = path.read_bytes()
+        # One byte past the limit is enough to know the file is too large, and no more
+        # than that is held in memory whatever is on disk.
+        with open(path, "rb") as handle:
+            data: bytes | None = handle.read(acceptance.MAX_BYTES + 1)
     except FileNotFoundError:
         data = None
     except OSError as error:
