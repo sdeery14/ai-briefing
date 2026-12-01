@@ -20,27 +20,40 @@ Not backed up, because each can be recreated:
 
 A snapshot holds stored article text and the model requests that quoted it, for as long as those are inside their retention. That text is private and was collected under each source's terms (ADR-010: "Backups contain the same private text and follow the same retention").
 
-So:
+The database purges text when its retention ends. A copy made earlier would still hold it. So every snapshot has a **lifetime**, 14 days unless you say otherwise, and two rules keep a snapshot from ever holding text past its retention:
+
+1. **A snapshot is written without any text that would expire during its lifetime.** Article text and model requests whose retention ends within the next 14 days are left out of the copy. The live database keeps them until their own deadline.
+2. **A snapshot is deleted when its lifetime ends.** The command removes its own snapshots older than 14 days each time it runs.
+
+**You must apply rule 2 wherever you copy a snapshot.** The command cannot reach the off-device destination. Set a 14-day expiry there (a lifecycle rule on a bucket, or a dated clean-up on another machine). If the destination keeps copies longer than the lifetime the snapshot was made with, it holds text past its retention.
+
+What this costs: after a restore, article text that was within 14 days of expiry is gone. Its hash, the document's metadata, the stored quotations and every assessment remain, exactly as after the ordinary purge.
+
+Also:
 
 - **Encrypt a snapshot before it leaves the device.**
-- **Do not keep snapshots for long.** The database purges text when its retention ends, but an old snapshot still holds it. Keeping the newest 14 nightly snapshots means text can outlive its retention by at most 14 days in a backup. Keep fewer if you want that margin smaller, and apply the same limit at the off-device destination.
-- **After any restore, run `ai-briefing retention purge`** so text whose retention ended while it sat in the snapshot is removed at once.
+- **After any restore, run `ai-briefing retention purge`**, so anything whose retention ended since the snapshot was made is removed at once.
 - Never commit a snapshot, and never put one in the export directory.
 
 ## Take a snapshot
 
 ```sh
-ai-briefing backup --to /srv/ai-briefing/backup --keep 14
+ai-briefing backup --to /srv/ai-briefing/backup
 ```
 
 What it does:
 
 1. Takes the job lock, so no job is part-way through writing. If a job is running it refuses and exits 1; run it again later.
 2. Copies a consistent view of the database with SQLite's online backup. This is safe in WAL mode and while something is reading.
-3. Checks the copy: `PRAGMA integrity_check`, and that it is at this version's schema revision.
-4. Only then renames it into place as `ai_briefing-<UTC time>.sqlite3`. A failed backup leaves nothing behind.
-5. With `--keep N`, removes all but the newest N snapshots it wrote in that directory. It never removes any other file.
-6. Prints one line of JSON: the snapshot's path, size, SHA-256, schema revision, and the names it removed.
+3. Removes from the copy the text that would expire during the snapshot's lifetime, and rebuilds the file so that text is not left in unused pages.
+4. Checks the copy: `PRAGMA integrity_check`, and that it is at this version's schema revision.
+5. Only then renames it into place as `ai_briefing-<UTC time>.sqlite3`. A failed backup leaves nothing behind.
+6. Removes the snapshots it wrote in that directory that are older than the lifetime. It never removes any other file.
+7. Prints one line of JSON: the snapshot's path, size, SHA-256, schema revision, the lifetime in days, how much was left out, and the names it removed.
+
+`--keep-days N` sets the lifetime (default 14). A shorter lifetime leaves less out of each snapshot and gives fewer nights to go back to. Use the same number at the off-device destination.
+
+The snapshot needs free space in the snapshot directory of about twice the database's size while it is being written.
 
 The live database is only read. The snapshot is a single ordinary file with no `-wal` or `-shm` companion.
 
@@ -79,7 +92,9 @@ rsync -a --ignore-existing /srv/ai-briefing/backup/*.age backup-host:/srv/backup
 rclone copy --include "*.age" /srv/ai-briefing/backup remote:bucket/ai-briefing
 ```
 
-These are examples. Check each tool's own documentation for your versions, and apply the same short lifetime at the destination (a lifecycle rule on a bucket, or a dated clean-up on the other machine). Remove local `.age` files once they are copied; `--keep` does not touch them.
+These are examples. Check each tool's own documentation for your versions.
+
+**Set the destination to delete each copy when the snapshot's lifetime ends** (14 days by default): a lifecycle rule on a bucket, or a dated clean-up on the other machine. This is required, not housekeeping; see "What a snapshot contains". Remove local `.age` files once they are copied: the backup command removes only its own `.sqlite3` snapshots.
 
 Schedule the snapshot and the copy nightly, at a time when no job runs. The deployment guide gives the timer unit.
 

@@ -7,13 +7,19 @@ job lock, so no job is writing. The copy goes to a temporary name in the destina
 directory and is renamed into place only after it has been checked, so the directory
 never holds a snapshot that is partial or does not open.
 
+**A snapshot follows the same retention as the database (ADR-010).** A copy made today
+and kept for two weeks would otherwise hold article text for two weeks after the
+database had purged it. So a snapshot has a stated lifetime, and it is written without
+any article text or model request whose retention ends inside that lifetime: the
+retention purge is applied to the copy as it will stand on its last day. The copy is
+then rebuilt, so the removed text is not left in unused pages of the file. Snapshots
+older than the lifetime are removed. Whoever copies a snapshot elsewhere must delete
+that copy on the same schedule.
+
 A snapshot is one ordinary file: it is switched out of WAL mode before it is closed, so
 there is no ``-wal`` or ``-shm`` file to copy with it, and it can be read from a
-read-only directory.
-
-A snapshot holds everything the database holds, including stored article text and model
-requests that are still inside their retention. It is private data and follows the same
-retention (ADR-010). ``docs/operations/backup-and-restore.md`` says how to protect it.
+read-only directory. What it does hold is still private data;
+``docs/operations/backup-and-restore.md`` says how to protect it.
 
 Restoring is deliberately not a command: nothing here ever writes to the live database.
 """
@@ -24,17 +30,25 @@ import hashlib
 import os
 import re
 import sqlite3
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
-from datetime import UTC, datetime
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
+
+from sqlalchemy.exc import SQLAlchemyError
+
+from ai_briefing.domain.records import Source
+from ai_briefing.storage import database as storage
+from ai_briefing.storage.retention import purge_now
 
 PREFIX = "ai_briefing-"
 SUFFIX = ".sqlite3"
+STAMP = "%Y%m%dT%H%M%SZ"
 # Only files with exactly this shape were written by this command, and only they are
 # ever removed by it.
-SNAPSHOT_NAME = re.compile(r"ai_briefing-\d{8}T\d{6}Z\.sqlite3")
+SNAPSHOT_NAME = re.compile(r"ai_briefing-(\d{8}T\d{6}Z)\.sqlite3")
+DEFAULT_KEEP_DAYS = 14
 _CHUNK = 1 << 20
 
 
@@ -48,10 +62,23 @@ class Snapshot:
     size: int
     sha256: str
     revision: str | None
+    # What was left out because its retention ends within the snapshot's lifetime.
+    withheld: Mapping[str, int] = field(default_factory=dict, compare=False)
 
 
 def snapshot_name(now: datetime) -> str:
-    return f"{PREFIX}{now.astimezone(UTC):%Y%m%dT%H%M%SZ}{SUFFIX}"
+    return f"{PREFIX}{now.astimezone(UTC).strftime(STAMP)}{SUFFIX}"
+
+
+def taken_at(name: str) -> datetime | None:
+    """When a snapshot was taken, from its name; ``None`` if the name is not one of ours."""
+    match = SNAPSHOT_NAME.fullmatch(name)
+    if match is None:
+        return None
+    try:
+        return datetime.strptime(match.group(1), STAMP).replace(tzinfo=UTC)
+    except ValueError:
+        return None
 
 
 @contextmanager
@@ -101,14 +128,45 @@ def verify(path: Path, expected_revision: str | None) -> Snapshot:
     return Snapshot(path=path, size=path.stat().st_size, sha256=_digest(path), revision=revision)
 
 
+def _withhold(
+    copy: Path, rebuilt: Path, catalogue: Sequence[Source], last_day: datetime
+) -> dict[str, int]:
+    """Apply the retention purge to the copy as it will stand on its last day, then
+    write it out again as ``rebuilt``, so nothing removed survives in unused pages."""
+    engine = storage.create_database_engine(copy)
+    try:
+        with engine.begin() as connection:
+            counts = purge_now(connection, catalogue, last_day)
+    finally:
+        engine.dispose()
+    with closing(sqlite3.connect(copy, isolation_level=None)) as connection:
+        # One file, readable anywhere: no write-ahead log to carry with it.
+        connection.execute("PRAGMA journal_mode = DELETE")
+        # Written straight to its place beside the copy: no temporary directory is used.
+        connection.execute("VACUUM INTO ?", (str(rebuilt),))
+    return {
+        "bodies_withheld": counts["bodies_purged"],
+        "requests_withheld": counts["requests_purged"],
+    }
+
+
 def snapshot(
-    database: Path, directory: Path, now: datetime, expected_revision: str | None
+    database: Path,
+    directory: Path,
+    catalogue: Sequence[Source],
+    *,
+    now: datetime,
+    keep_for: timedelta,
+    expected_revision: str | None,
 ) -> Snapshot:
     """Write a checked snapshot of ``database`` into ``directory`` and return it.
 
-    The caller holds the job lock. If anything fails, no file is left behind and
-    :class:`BackupError` is raised.
+    ``keep_for`` is how long the snapshot may exist, here or anywhere it is copied. Text
+    whose retention ends before then is left out. The caller holds the job lock. If
+    anything fails, no file is left behind and :class:`BackupError` is raised.
     """
+    if keep_for < timedelta(days=1):
+        raise BackupError("a snapshot is kept for at least one day")
     if not database.is_file():
         raise BackupError(f"{database} does not exist")
     try:
@@ -118,36 +176,33 @@ def snapshot(
     if directory.resolve() == database.resolve().parent:
         raise BackupError("the snapshot directory must not be the database's own directory")
     target = directory / snapshot_name(now)
+    copied = directory / f".{target.name}.{os.getpid()}.copy.tmp"
     temporary = directory / f".{target.name}.{os.getpid()}.tmp"
     try:
-        with _read_only(database) as source, closing(sqlite3.connect(temporary)) as copy:
+        with _read_only(database) as source, closing(sqlite3.connect(copied)) as copy:
             source.backup(copy)
-            # One file, readable anywhere: no write-ahead log to carry with it.
-            copy.execute("PRAGMA journal_mode = DELETE")
-            copy.commit()
+        withheld = _withhold(copied, temporary, catalogue, now + keep_for)
         with open(temporary, "r+b") as handle:
             os.fsync(handle.fileno())
         verify(temporary, expected_revision)
         os.replace(temporary, target)
-    except (sqlite3.Error, OSError) as error:
+    except (sqlite3.Error, SQLAlchemyError, OSError) as error:
         raise BackupError(f"the snapshot was not made: {type(error).__name__}") from error
     finally:
-        for leftover in (temporary, Path(f"{temporary}-journal"), Path(f"{temporary}-wal")):
-            leftover.unlink(missing_ok=True)
-    return verify(target, expected_revision)
+        for working in (copied, temporary):
+            for suffix in ("", "-journal", "-wal", "-shm"):
+                Path(f"{working}{suffix}").unlink(missing_ok=True)
+    checked = verify(target, expected_revision)
+    return Snapshot(checked.path, checked.size, checked.sha256, checked.revision, withheld)
 
 
-def prune(directory: Path, keep: int) -> list[Path]:
-    """Remove all but the newest ``keep`` snapshots this command wrote, and return the
-    ones removed. Any other file in the directory is left alone."""
-    if keep < 1:
-        raise BackupError("at least one snapshot is kept")
-    ours = sorted(
-        path
-        for path in directory.iterdir()
-        if path.is_file() and SNAPSHOT_NAME.fullmatch(path.name)
-    )
-    removed = ours[:-keep]
-    for path in removed:
-        path.unlink()
+def prune(directory: Path, now: datetime, keep_for: timedelta) -> list[Path]:
+    """Remove the snapshots this command wrote that are older than ``keep_for``, and
+    return the ones removed. Any other file in the directory is left alone."""
+    removed = []
+    for path in sorted(directory.iterdir()):
+        taken = taken_at(path.name)
+        if taken is not None and path.is_file() and now - taken > keep_for:
+            path.unlink()
+            removed.append(path)
     return removed

@@ -138,10 +138,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     backup.add_argument("--to", metavar="DIR", help="the directory to write the snapshot into")
     backup.add_argument(
-        "--keep",
+        "--keep-days",
         metavar="N",
         type=int,
-        help="afterwards, remove all but the newest N snapshots this command wrote in DIR",
+        default=14,
+        help="how long a snapshot may be kept (default: 14). Text whose retention ends "
+        "within N days is left out of it, and snapshots older than N days are removed",
     )
     backup.add_argument("--database", help=DATABASE_HELP)
     backup_commands = backup.add_subparsers(dest="backup_command", metavar="action")
@@ -610,10 +612,12 @@ def _retention_purge(database: str | None) -> int:
     return 0
 
 
-def _backup(database: str | None, directory: str | None, keep: int | None) -> int:
+def _backup(database: str | None, directory: str | None, keep_days: int) -> int:
     """Write a checked snapshot. The live database is only read."""
+    from datetime import timedelta
     from pathlib import Path
 
+    from ai_briefing.sources.catalogue import CatalogueError, load_catalogue
     from ai_briefing.storage import database as storage
     from ai_briefing.storage.backup import BackupError, prune, snapshot
     from ai_briefing.storage.lock import LockHeld, job_lock
@@ -622,21 +626,32 @@ def _backup(database: str | None, directory: str | None, keep: int | None) -> in
     try:
         if not directory:
             raise BackupError("say where to write the snapshot with --to DIR")
-        if keep is not None and keep < 1:
-            raise BackupError("--keep must be at least 1")
+        if keep_days < 1:
+            raise BackupError("--keep-days must be at least 1")
         if not path.is_file():
             raise BackupError(f"{path} does not exist")
+        catalogue = load_catalogue()
+        keep_for, now = timedelta(days=keep_days), current_time()
         # Under the job lock, so no job is part-way through writing.
         with job_lock(path):
-            made = snapshot(path, Path(directory), current_time(), storage.head_revision())
-            removed = prune(Path(directory), keep) if keep is not None else []
-    except (BackupError, LockHeld, storage.StorageError, OSError) as error:
+            made = snapshot(
+                path,
+                Path(directory),
+                catalogue,
+                now=now,
+                keep_for=keep_for,
+                expected_revision=storage.head_revision(),
+            )
+            removed = prune(Path(directory), now, keep_for)
+    except (BackupError, CatalogueError, LockHeld, storage.StorageError, OSError) as error:
         return _fail(error)
     summary = {
         "snapshot": str(made.path),
         "bytes": made.size,
         "sha256": made.sha256,
         "revision": made.revision,
+        "keep_days": keep_days,
+        "withheld": dict(made.withheld),
         "removed": [removed_path.name for removed_path in removed],
     }
     sys.stdout.write(json.dumps(summary, sort_keys=True) + "\n")
@@ -873,7 +888,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "backup" and args.backup_command == "verify":
         return _backup_verify(args.file)
     if args.command == "backup":
-        return _backup(args.database, args.to, args.keep)
+        return _backup(args.database, args.to, args.keep_days)
     if args.command == "run":
         return _run_day(args.database, args.date, args.timezone, args.replay)
     if args.command == "doctor":

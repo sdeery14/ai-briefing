@@ -1,8 +1,9 @@
-"""Snapshots of the database, and restoring one (issue 2.4; ADR-002, ADR-008).
+"""Snapshots of the database, and restoring one (issue 2.4; ADR-002, ADR-008, ADR-010).
 
 A snapshot must be a consistent copy however busy the database is, must never be left
-half-written, and must restore to a database that ``doctor`` accepts. Nothing here ever
-writes to the database being backed up.
+half-written, must restore to a database that ``doctor`` accepts, and must not hold
+article text past its retention for as long as the snapshot itself is kept. Nothing here
+ever writes to the database being backed up.
 """
 
 from __future__ import annotations
@@ -18,20 +19,45 @@ from typing import Any
 import pytest
 from sqlalchemy import Engine, select, text
 
+from ai_briefing.domain.records import Source
 from ai_briefing.llm.config import ModelsConfig
 from ai_briefing.runtime import cli
 from ai_briefing.storage import backup, database, schema
-from ai_briefing.storage.backup import BackupError
+from ai_briefing.storage.backup import BackupError, Snapshot
 from ai_briefing.storage.lock import job_lock
 
-from .conftest import NOW, VENDOR_PAGE_TEXT, FakeTransport, ScriptedBackend, run_day
+from .conftest import (
+    CATALOGUE,
+    NOW,
+    VENDOR_PAGE_TEXT,
+    FakeTransport,
+    ScriptedBackend,
+    catalogue_yaml,
+    run_day,
+)
 
 FAKE_KEY = "sk-ant-test-0000-not-a-real-key"
 HEAD = database.head_revision()
+DAYS = timedelta(days=1)
+FORTNIGHT = 14 * DAYS
+SECRET_TEXT = VENDOR_PAGE_TEXT.encode()
+
+
+def snap(
+    source: Path,
+    directory: Path,
+    *,
+    now: datetime = NOW,
+    keep_for: timedelta = FORTNIGHT,
+    catalogue: tuple[Source, ...] = CATALOGUE,
+) -> Snapshot:
+    return backup.snapshot(
+        source, directory, catalogue, now=now, keep_for=keep_for, expected_revision=HEAD
+    )
 
 
 def everything(path: Path) -> dict[str, list[tuple[Any, ...]]]:
-    """Every row of every table, read with a plain connection."""
+    """Every row of every table."""
     engine = database.create_database_engine(path)
     try:
         with engine.connect() as connection:
@@ -41,6 +67,15 @@ def everything(path: Path) -> dict[str, list[tuple[Any, ...]]]:
             }
     finally:
         engine.dispose()
+
+
+def restore(snapshot: Path, directory: Path) -> Path:
+    """The documented restore: the snapshot copied into an empty directory under the
+    database's name."""
+    directory.mkdir(parents=True)
+    restored = directory / "ai_briefing.sqlite3"
+    shutil.copyfile(snapshot, restored)
+    return restored
 
 
 @pytest.fixture
@@ -58,25 +93,24 @@ def files(directory: Path) -> list[str]:
 
 
 def test_a_snapshot_is_one_checked_file_named_for_its_time(a_day: Path, tmp_path: Path) -> None:
-    made = backup.snapshot(a_day, tmp_path / "backups", NOW, HEAD)
+    made = snap(a_day, tmp_path / "backups")
     assert made.path.name == "ai_briefing-20261119T111500Z.sqlite3"
     assert files(tmp_path / "backups") == [made.path.name]  # no journal, no temporary file
     assert made.size == made.path.stat().st_size > 0
     assert made.sha256 == hashlib.sha256(made.path.read_bytes()).hexdigest()
     assert made.revision == HEAD
-    assert backup.SNAPSHOT_NAME.fullmatch(made.path.name)
+    assert backup.taken_at(made.path.name) == NOW
 
 
 def test_a_snapshot_restores_to_the_same_content(a_day: Path, tmp_path: Path) -> None:
     before = everything(a_day)
     assert sum(len(rows) for rows in before.values()) > 50
-    made = backup.snapshot(a_day, tmp_path / "backups", NOW, HEAD)
-    restored = tmp_path / "restored" / "ai_briefing.sqlite3"
-    restored.parent.mkdir()
-    shutil.copyfile(made.path, restored)
+    made = snap(a_day, tmp_path / "backups")
+    # Nothing is near the end of its 90 days, so nothing was left out.
+    assert made.withheld == {"bodies_withheld": 0, "requests_withheld": 0}
+    restored = restore(made.path, tmp_path / "restored")
     assert everything(restored) == before
-    # It holds what the database holds, including stored article text.
-    assert any(VENDOR_PAGE_TEXT in str(row) for row in before["document_observations"])
+    assert SECRET_TEXT in made.path.read_bytes()
 
 
 def test_a_snapshot_taken_while_the_database_is_in_use_is_consistent(
@@ -91,11 +125,9 @@ def test_a_snapshot_taken_while_the_database_is_in_use_is_consistent(
     assert Path(f"{a_day}-wal").stat().st_size > 0
     with engine.connect() as reader:
         reader.execute(select(schema.sources)).fetchall()
-        made = backup.snapshot(a_day, tmp_path / "backups", NOW, HEAD)
-    restored = tmp_path / "restored.sqlite3"
-    shutil.copyfile(made.path, restored)
-    found = everything(restored)
-    assert found == everything(a_day)
+        made = snap(a_day, tmp_path / "backups")
+    restored = restore(made.path, tmp_path / "restored")
+    assert everything(restored) == everything(a_day)
     # The write that was only in the log is in the snapshot.
     restored_engine = database.create_database_engine(restored)
     try:
@@ -108,8 +140,9 @@ def test_a_snapshot_taken_while_the_database_is_in_use_is_consistent(
 
 def test_a_snapshot_never_changes_the_database_it_copies(a_day: Path, tmp_path: Path) -> None:
     before = everything(a_day)
-    backup.snapshot(a_day, tmp_path / "backups", NOW, HEAD)
-    backup.snapshot(a_day, tmp_path / "backups", NOW + timedelta(seconds=1), HEAD)
+    # Even one that leaves text out: the text is removed from the copy only.
+    snap(a_day, tmp_path / "backups", now=NOW + 80 * DAYS)
+    snap(a_day, tmp_path / "backups", now=NOW + 200 * DAYS)
     assert everything(a_day) == before
     with sqlite3.connect(a_day) as connection:
         assert connection.execute("PRAGMA journal_mode").fetchone() == ("wal",)
@@ -118,27 +151,100 @@ def test_a_snapshot_never_changes_the_database_it_copies(a_day: Path, tmp_path: 
 def test_a_snapshot_is_a_plain_file_that_needs_no_write_ahead_log(
     a_day: Path, tmp_path: Path
 ) -> None:
-    made = backup.snapshot(a_day, tmp_path / "backups", NOW, HEAD)
+    made = snap(a_day, tmp_path / "backups")
     with sqlite3.connect(f"{made.path.as_uri()}?mode=ro", uri=True) as connection:
         assert connection.execute("PRAGMA journal_mode").fetchone() == ("delete",)
     assert files(tmp_path / "backups") == [made.path.name]
 
 
-def test_a_failed_snapshot_leaves_no_partial_file(
+# --- a snapshot follows the same retention (ADR-010) ------------------------------------------
+
+
+def held_text(path: Path) -> list[tuple[Any, ...]]:
+    return [
+        row
+        for row in everything(path)["document_observations"]
+        if any(isinstance(value, str) and VENDOR_PAGE_TEXT in value for value in row)
+    ]
+
+
+def test_text_that_would_expire_while_the_snapshot_is_kept_is_left_out(
+    a_day: Path, tmp_path: Path
+) -> None:
+    # The vendor's text is kept 90 days. On day 80 it has 10 days left, and a snapshot
+    # kept for 14 days would outlive it by 4. So the snapshot is written without it.
+    made = snap(a_day, tmp_path / "backups", now=NOW + 80 * DAYS)
+    assert made.withheld["bodies_withheld"] == 1
+    assert made.withheld["requests_withheld"] >= 1
+    restored = restore(made.path, tmp_path / "restored")
+    assert held_text(restored) == []
+    # Not in a row, and not left behind in an unused page of the file either.
+    assert SECRET_TEXT not in made.path.read_bytes()
+    assert files(tmp_path / "backups") == [made.path.name]
+    # The database itself still has it: its 90 days are not over.
+    assert len(held_text(a_day)) == 1
+
+
+def test_text_with_longer_left_than_the_snapshot_is_kept_in_it(a_day: Path, tmp_path: Path) -> None:
+    # On day 70 the text has 20 days left: more than the snapshot's 14.
+    made = snap(a_day, tmp_path / "backups", now=NOW + 70 * DAYS)
+    assert made.withheld == {"bodies_withheld": 0, "requests_withheld": 0}
+    assert len(held_text(restore(made.path, tmp_path / "restored"))) == 1
+    # Kept for 30 days instead, the same snapshot would outlive the text.
+    longer = snap(a_day, tmp_path / "longer", now=NOW + 70 * DAYS, keep_for=30 * DAYS)
+    assert longer.withheld["bodies_withheld"] == 1
+    assert SECRET_TEXT not in longer.path.read_bytes()
+
+
+def test_what_is_left_out_is_only_the_text(a_day: Path, tmp_path: Path) -> None:
+    made = snap(a_day, tmp_path / "backups", now=NOW + 80 * DAYS)
+    live, restored = everything(a_day), everything(restore(made.path, tmp_path / "restored"))
+    changed = {name for name in live if live[name] != restored[name]}
+    assert changed == {"document_observations", "llm_calls"}
+    # The same rows are there; hashes, evidence, assessments and briefings are untouched.
+    for name in changed:
+        assert [row[0] for row in live[name]] == [row[0] for row in restored[name]]
+    for name in (
+        "evidence_items",
+        "editorial_assessments",
+        "editorial_decisions",
+        "source_documents",
+    ):
+        assert live[name] == restored[name]
+        assert live[name]
+
+
+def test_text_from_a_source_that_no_longer_permits_it_is_never_in_a_snapshot(
+    a_day: Path, tmp_path: Path
+) -> None:
+    without_vendor = tuple(source for source in CATALOGUE if source.id != "vendor")
+    made = snap(a_day, tmp_path / "backups", catalogue=without_vendor)
+    assert made.withheld["bodies_withheld"] == 1
+    assert SECRET_TEXT not in made.path.read_bytes()
+
+
+def test_a_snapshot_must_be_kept_for_at_least_a_day(a_day: Path, tmp_path: Path) -> None:
+    with pytest.raises(BackupError, match="at least one day"):
+        snap(a_day, tmp_path / "backups", keep_for=timedelta(hours=1))
+    assert not (tmp_path / "backups").exists()
+
+
+# --- failure leaves nothing behind ------------------------------------------------------------
+
+
+def test_a_failed_check_leaves_no_partial_file(
     a_day: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    target = tmp_path / "backups"
-
-    def refuse(path: Path, expected: str | None) -> backup.Snapshot:
+    def refuse(path: Path, expected: str | None) -> Snapshot:
         raise BackupError("the copy did not pass its check")
 
     monkeypatch.setattr(backup, "verify", refuse)
     with pytest.raises(BackupError, match="did not pass its check"):
-        backup.snapshot(a_day, target, NOW, HEAD)
-    assert files(target) == []
+        snap(a_day, tmp_path / "backups")
+    assert files(tmp_path / "backups") == []
 
 
-def test_a_disk_error_while_copying_leaves_no_partial_file(
+def test_a_disk_error_leaves_no_partial_file(
     a_day: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     def full(_source: Path, _target: Path) -> None:
@@ -146,19 +252,31 @@ def test_a_disk_error_while_copying_leaves_no_partial_file(
 
     monkeypatch.setattr("ai_briefing.storage.backup.os.replace", full)
     with pytest.raises(BackupError, match="not made: OSError"):
-        backup.snapshot(a_day, tmp_path / "backups", NOW, HEAD)
+        snap(a_day, tmp_path / "backups")
+    assert files(tmp_path / "backups") == []
+
+
+def test_a_failure_while_leaving_text_out_leaves_no_partial_file(
+    a_day: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def broken(*_args: Any, **_kwargs: Any) -> dict[str, int]:
+        raise sqlite3.OperationalError("disk I/O error")
+
+    monkeypatch.setattr(backup, "purge_now", broken)
+    with pytest.raises(BackupError, match="not made: OperationalError"):
+        snap(a_day, tmp_path / "backups")
     assert files(tmp_path / "backups") == []
 
 
 def test_a_snapshot_is_not_written_beside_the_database(a_day: Path) -> None:
     with pytest.raises(BackupError, match="must not be the database's own directory"):
-        backup.snapshot(a_day, a_day.parent, NOW, HEAD)
+        snap(a_day, a_day.parent)
     assert not [name for name in files(a_day.parent) if name.startswith(backup.PREFIX)]
 
 
 def test_there_is_nothing_to_snapshot_without_a_database(tmp_path: Path) -> None:
     with pytest.raises(BackupError, match="does not exist"):
-        backup.snapshot(tmp_path / "absent.sqlite3", tmp_path / "backups", NOW, HEAD)
+        snap(tmp_path / "absent.sqlite3", tmp_path / "backups")
     assert not (tmp_path / "backups").exists()
 
 
@@ -166,14 +284,14 @@ def test_there_is_nothing_to_snapshot_without_a_database(tmp_path: Path) -> None
 
 
 def test_verify_accepts_a_good_snapshot_and_does_not_change_it(a_day: Path, tmp_path: Path) -> None:
-    made = backup.snapshot(a_day, tmp_path / "backups", NOW, HEAD)
+    made = snap(a_day, tmp_path / "backups")
     before = (made.path.read_bytes(), files(made.path.parent))
     assert backup.verify(made.path, HEAD) == made
     assert (made.path.read_bytes(), files(made.path.parent)) == before
 
 
 def test_verify_refuses_a_truncated_file(a_day: Path, tmp_path: Path) -> None:
-    made = backup.snapshot(a_day, tmp_path / "backups", NOW, HEAD)
+    made = snap(a_day, tmp_path / "backups")
     cut = tmp_path / "cut.sqlite3"
     cut.write_bytes(made.path.read_bytes()[: made.size // 2])
     with pytest.raises(BackupError, match=r"damaged|not a readable database"):
@@ -191,7 +309,7 @@ def test_verify_refuses_a_file_that_is_not_a_database(tmp_path: Path, content: b
 
 
 def test_verify_refuses_another_schema_revision(a_day: Path, tmp_path: Path) -> None:
-    made = backup.snapshot(a_day, tmp_path / "backups", NOW, HEAD)
+    made = snap(a_day, tmp_path / "backups")
     older = tmp_path / "older.sqlite3"
     shutil.copyfile(made.path, older)
     with sqlite3.connect(older) as connection:
@@ -207,27 +325,48 @@ def test_verify_refuses_another_schema_revision(a_day: Path, tmp_path: Path) -> 
         backup.verify(tmp_path / "absent.sqlite3", HEAD)
 
 
-# --- keeping only the newest ------------------------------------------------------------------
+# --- removing snapshots past their lifetime ---------------------------------------------------
 
 
-def test_keep_removes_only_this_commands_older_snapshots(a_day: Path, tmp_path: Path) -> None:
+def test_only_this_commands_snapshots_past_their_lifetime_are_removed(
+    a_day: Path, tmp_path: Path
+) -> None:
     target = tmp_path / "backups"
-    made = [
-        backup.snapshot(a_day, target, NOW + timedelta(days=offset), HEAD) for offset in range(4)
-    ]
+    made = [snap(a_day, target, now=NOW + night * DAYS) for night in (0, 1, 10, 15)]
     others = ["notes.txt", "ai_briefing-latest.sqlite3", "ai_briefing-20261119T111500Z.sqlite3.age"]
     for name in others:
         (target / name).write_text("someone else's file", encoding="utf-8")
     (target / "ai_briefing-20200101T000000Z.sqlite3").mkdir()  # a directory with our name
-    removed = backup.prune(target, keep=2)
-    assert removed == [made[0].path, made[1].path]
-    assert files(target) == sorted(
-        [made[2].path.name, made[3].path.name, *others, "ai_briefing-20200101T000000Z.sqlite3"]
+    (target / "ai_briefing-20269999T000000Z.sqlite3").write_text("not a time", encoding="utf-8")
+    kept_others = sorted(
+        [
+            *others,
+            "ai_briefing-20200101T000000Z.sqlite3",
+            "ai_briefing-20269999T000000Z.sqlite3",
+        ]
     )
-    assert backup.prune(target, keep=2) == []
-    with pytest.raises(BackupError, match="at least one"):
-        backup.prune(target, keep=0)
-    assert made[3].path.is_file()
+    # On night 15, the snapshots from nights 0 and 1 are 15 and 14 days old. Only the
+    # first is past 14 days.
+    removed = backup.prune(target, NOW + 15 * DAYS, FORTNIGHT)
+    assert removed == [made[0].path]
+    assert files(target) == sorted([*(m.path.name for m in made[1:]), *kept_others])
+    assert backup.prune(target, NOW + 15 * DAYS, FORTNIGHT) == []
+    # A week later two more are past it, and the newest is always left.
+    removed = backup.prune(target, NOW + 25 * DAYS, FORTNIGHT)
+    assert removed == [made[1].path, made[2].path]
+    assert files(target) == sorted([made[3].path.name, *kept_others])
+
+
+def test_a_snapshot_never_outlives_text_it_holds(a_day: Path, tmp_path: Path) -> None:
+    """The two rules together: whatever night a snapshot is taken, by the time the text's
+    90 days end, either the snapshot has been removed or it never held the text."""
+    target = tmp_path / "backups"
+    expiry = NOW + 90 * DAYS
+    for night in (0, 60, 75, 76, 77, 89):
+        made = snap(a_day, target / str(night), now=NOW + night * DAYS)
+        holds = SECRET_TEXT in made.path.read_bytes()
+        removed = backup.prune(made.path.parent, expiry + timedelta(minutes=1), FORTNIGHT)
+        assert not holds or removed == [made.path], night
 
 
 # --- the commands -----------------------------------------------------------------------------
@@ -235,8 +374,12 @@ def test_keep_removes_only_this_commands_older_snapshots(a_day: Path, tmp_path: 
 
 @pytest.fixture
 def host(a_day: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> list[str]:
-    real = Path(__file__).resolve().parents[2] / "config"
-    monkeypatch.setenv("AI_BRIEFING_CONFIG", str(real))
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    (config_dir / "sources.yaml").write_text(catalogue_yaml(), encoding="utf-8")
+    real = Path(__file__).resolve().parents[2] / "config" / "models.yaml"
+    (config_dir / "models.yaml").write_bytes(real.read_bytes())
+    monkeypatch.setenv("AI_BRIEFING_CONFIG", str(config_dir))
     monkeypatch.setenv("ANTHROPIC_API_KEY", FAKE_KEY)
     monkeypatch.setenv("AI_BRIEFING_ENV_FILE", str(tmp_path / "no-such.env"))
     monkeypatch.setenv("AI_BRIEFING_TIMEZONE", "UTC")
@@ -259,6 +402,8 @@ def test_the_backup_command_writes_a_snapshot_and_says_what_it_wrote(
         "bytes": snapshot.stat().st_size,
         "sha256": hashlib.sha256(snapshot.read_bytes()).hexdigest(),
         "revision": HEAD,
+        "keep_days": 14,
+        "withheld": {"bodies_withheld": 0, "requests_withheld": 0},
         "removed": [],
     }
 
@@ -268,11 +413,7 @@ def test_a_restored_snapshot_in_a_clean_directory_passes_doctor(
 ) -> None:
     assert cli.main(["backup", "--to", str(tmp_path / "backups"), *host]) == 0
     snapshot = Path(json.loads(capsys.readouterr().out)["snapshot"])
-    # The documented restore: an empty data directory, the snapshot copied in under the
-    # database's name, then doctor.
-    restored = tmp_path / "clean" / "ai_briefing.sqlite3"
-    restored.parent.mkdir()
-    shutil.copyfile(snapshot, restored)
+    restored = restore(snapshot, tmp_path / "clean")
     assert cli.main(["doctor", "--json", "--database", str(restored)]) == 0
     report = json.loads(capsys.readouterr().out)
     found = {check["name"]: check["status"] for check in report["checks"]}
@@ -282,31 +423,32 @@ def test_a_restored_snapshot_in_a_clean_directory_passes_doctor(
     for job in ("collect", "screen", "assess"):
         assert found[f"job {job}"] == "ok"
     assert everything(restored) == everything(a_day)
-    # And the restored database is usable: the day's jobs run on it and add nothing.
-    engine = database.create_database_engine(restored)
-    try:
-        with engine.connect() as connection:
-            assert database.settings(connection)["journal_mode"] == "wal"
-    finally:
-        engine.dispose()
+    # The step after doctor in the documented restore: the purge runs on it.
+    assert cli.main(["retention", "purge", "--database", str(restored)]) == 0
 
 
-def test_the_backup_command_keeps_only_the_newest(
+def test_the_backup_command_leaves_out_expiring_text_and_removes_old_snapshots(
     host: list[str],
+    a_day: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     target = tmp_path / "backups"
-    names = []
-    for night in range(3):
-        at = NOW + timedelta(days=night)
+    summaries = []
+    for night in (0, 7, 15, 85):
+        at = NOW + night * DAYS
         monkeypatch.setattr(cli, "current_time", lambda at=at: at)
-        assert cli.main(["backup", "--to", str(target), "--keep", "2", *host]) == 0
-        summary = json.loads(capsys.readouterr().out)
-        names.append(Path(summary["snapshot"]).name)
-    assert summary["removed"] == [names[0]]
-    assert files(target) == names[1:]
+        assert cli.main(["backup", "--to", str(target), "--keep-days", "7", *host]) == 0
+        summaries.append(json.loads(capsys.readouterr().out))
+    names = [Path(summary["snapshot"]).name for summary in summaries]
+    # Kept for 7 days: on night 15 the snapshots from nights 0 and 7 are both past it.
+    assert [summary["removed"] for summary in summaries] == [[], [], names[0:2], [names[2]]]
+    assert files(target) == [names[3]]
+    assert [summary["withheld"]["bodies_withheld"] for summary in summaries] == [0, 0, 0, 1]
+    assert summaries[3]["keep_days"] == 7
+    assert SECRET_TEXT not in (target / names[3]).read_bytes()
+    assert len(held_text(a_day)) == 1
 
 
 def test_the_backup_command_refuses_while_a_job_holds_the_lock(
@@ -323,7 +465,7 @@ def test_the_backup_command_refuses_while_a_job_holds_the_lock(
     ("arguments", "message"),
     [
         ([], "--to DIR"),
-        (["--to", "{backups}", "--keep", "0"], "--keep must be at least 1"),
+        (["--to", "{backups}", "--keep-days", "0"], "--keep-days must be at least 1"),
         (["--to", "{data}"], "must not be the database's own directory"),
     ],
 )
@@ -378,7 +520,12 @@ def test_the_verify_command(
 
 
 def test_a_snapshot_name_sorts_by_time_and_is_in_utc() -> None:
-    eastern = datetime(2026, 11, 19, 23, 30, tzinfo=UTC).astimezone()
-    assert backup.snapshot_name(eastern) == "ai_briefing-20261119T233000Z.sqlite3"
+    local = datetime(2026, 11, 19, 23, 30, tzinfo=UTC).astimezone()
+    assert backup.snapshot_name(local) == "ai_briefing-20261119T233000Z.sqlite3"
     names = [backup.snapshot_name(NOW + timedelta(hours=h)) for h in (30, 0, 12)]
     assert sorted(names) == [names[1], names[2], names[0]]
+    assert backup.taken_at("ai_briefing-20261119T233000Z.sqlite3") == datetime(
+        2026, 11, 19, 23, 30, tzinfo=UTC
+    )
+    for name in ("notes.txt", "ai_briefing-latest.sqlite3", "ai_briefing-20269999T000000Z.sqlite3"):
+        assert backup.taken_at(name) is None
