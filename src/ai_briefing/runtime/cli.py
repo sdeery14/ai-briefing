@@ -147,9 +147,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     doctor = commands.add_parser(
-        "doctor", help="check the database, sources, runs, budget and disk"
+        "doctor", help="check the host, the database, sources, runs, budget and the export"
     )
     doctor.add_argument("--database", help=DATABASE_HELP)
+    doctor.add_argument("--json", action="store_true", help="print the results as one JSON object")
 
     budget = commands.add_parser("budget", help="show model spend")
     budget_commands = budget.add_subparsers(dest="budget_command", metavar="action", required=True)
@@ -667,7 +668,8 @@ def _run_day(
     return 0 if result.ok else 2
 
 
-def _doctor(database: str | None) -> int:
+def _doctor(database: str | None, as_json: bool = False) -> int:
+    from ai_briefing.briefings.export import export_directory
     from ai_briefing.llm.config import ModelsConfigError, load_models_config
     from ai_briefing.runtime import doctor
     from ai_briefing.sources.catalogue import CatalogueError, load_catalogue
@@ -691,9 +693,19 @@ def _doctor(database: str | None) -> int:
     except ModelsConfigError as error:
         config = None
         checks.append(doctor.Check("models", doctor.FAIL, str(error)[:200]))
+    if config is not None:
+        checks.append(doctor.check_api_key(config.provider.api_key_env))
+    checks.append(doctor.check_timezone(os.environ))
     database_check, usable = doctor.check_database(path)
     checks.append(database_check)
+    checks.append(doctor.check_data_directory(path))
     checks.append(doctor.check_disk(path))
+    exports = export_directory(None, path)
+    checks.append(doctor.check_export_directory(exports))
+    feedback = doctor.check_feedback_directory(os.environ)
+    if feedback is not None:
+        checks.append(feedback)
+    checks.append(doctor.check_export(exports, now))
     if usable:
         engine = storage.create_database_engine(path)
         try:
@@ -703,7 +715,7 @@ def _doctor(database: str | None) -> int:
                 checks.append(doctor.check_budget(engine, config.budget, now))
         finally:
             engine.dispose()
-    sys.stdout.write(doctor.render(checks))
+    sys.stdout.write(doctor.render_json(checks) if as_json else doctor.render(checks))
     return 1 if doctor.worst(checks) == doctor.FAIL else 0
 
 
@@ -790,7 +802,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "run":
         return _run_day(args.database, args.date, args.timezone, args.replay)
     if args.command == "doctor":
-        return _doctor(args.database)
+        return _doctor(args.database, args.json)
     if args.command == "budget" and args.budget_command == "status":
         return _budget_status(args.database, args.format)
     # No command given: show what the command is.
