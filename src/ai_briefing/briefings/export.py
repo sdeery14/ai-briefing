@@ -45,6 +45,11 @@ def export_directory(explicit: str | os.PathLike[str] | None, database: Path) ->
     return Path(chosen) if chosen else database.parent / DEFAULT_DIRECTORY
 
 
+def file_bytes(content: dict[str, Any]) -> bytes:
+    """A briefing as the bytes of its export file. The same briefing gives the same bytes."""
+    return (json.dumps(content, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode()
+
+
 def export(content: dict[str, Any], directory: Path) -> Exported:
     """Validate a briefing and write it as the current file and as its archive copy.
 
@@ -67,7 +72,7 @@ def export(content: dict[str, Any], directory: Path) -> Exported:
     briefing_id = str(content["briefing_id"])
     if not _FILE_SAFE.fullmatch(briefing_id):
         raise ExportError("the briefing's id cannot be used as a file name")
-    data = (json.dumps(content, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode()
+    data = file_bytes(content)
     archive = directory / ARCHIVE
     archive.mkdir(parents=True, exist_ok=True)
     archived = archive / f"{briefing_id}.json"

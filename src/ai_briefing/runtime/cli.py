@@ -133,9 +133,29 @@ def build_parser() -> argparse.ArgumentParser:
     )
     purge.add_argument("--database", help=DATABASE_HELP)
 
+    backup = commands.add_parser(
+        "backup", help="write a consistent snapshot of the database, or check one"
+    )
+    backup.add_argument("--to", metavar="DIR", help="the directory to write the snapshot into")
+    backup.add_argument(
+        "--keep-days",
+        metavar="N",
+        type=int,
+        default=14,
+        help="how long this snapshot may be kept (default: 14). Text whose retention ends "
+        "within that time is left out of it. Every snapshot is removed on its own expiry",
+    )
+    backup.add_argument("--database", help=DATABASE_HELP)
+    backup_commands = backup.add_subparsers(dest="backup_command", metavar="action")
+    verify = backup_commands.add_parser(
+        "verify", help="check that a snapshot is whole and at this version's schema"
+    )
+    verify.add_argument("file", metavar="FILE", help="the snapshot to check")
+
     run = commands.add_parser(
         "run",
-        help="run the day's jobs in order: collect, process, compose the briefing, purge",
+        help="run the day's jobs in order: collect, process, compose and export the "
+        "briefing, purge",
     )
     run.add_argument("--date", help="the local date to run for (default: today)")
     run.add_argument("--timezone", help=TIMEZONE_HELP)
@@ -147,9 +167,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     doctor = commands.add_parser(
-        "doctor", help="check the database, sources, runs, budget and disk"
+        "doctor", help="check the host, the database, sources, runs, budget and the export"
     )
     doctor.add_argument("--database", help=DATABASE_HELP)
+    doctor.add_argument("--json", action="store_true", help="print the results as one JSON object")
 
     budget = commands.add_parser("budget", help="show model spend")
     budget_commands = budget.add_subparsers(dest="budget_command", metavar="action", required=True)
@@ -592,11 +613,85 @@ def _retention_purge(database: str | None) -> int:
     return 0
 
 
+def _backup(database: str | None, directory: str | None, keep_days: int) -> int:
+    """Write a checked snapshot. The live database is only read."""
+    from datetime import timedelta
+    from pathlib import Path
+
+    from ai_briefing.sources.catalogue import CatalogueError, load_catalogue
+    from ai_briefing.storage import database as storage
+    from ai_briefing.storage.backup import BackupError, clear_abandoned, prune, snapshot
+    from ai_briefing.storage.lock import LockHeld, job_lock
+
+    path = storage.database_path(database)
+    try:
+        if not directory:
+            raise BackupError("say where to write the snapshot with --to DIR")
+        if keep_days < 1:
+            raise BackupError("--keep-days must be at least 1")
+        if not path.is_file():
+            raise BackupError(f"{path} does not exist")
+        if Path(directory).resolve() == path.resolve().parent:
+            raise BackupError("the snapshot directory must not be the database's own directory")
+        catalogue = load_catalogue()
+        keep_for, now = timedelta(days=keep_days), current_time()
+        # Under the job lock, so no job is part-way through writing.
+        with job_lock(path):
+            # First, and whether or not a new snapshot can be made: a full disk must not
+            # stop expired snapshots, or an interrupted run's working copy, being removed.
+            removed = prune(Path(directory), now)
+            abandoned = clear_abandoned(Path(directory))
+            made = snapshot(
+                path,
+                Path(directory),
+                catalogue,
+                now=now,
+                keep_for=keep_for,
+                expected_revision=storage.head_revision(),
+            )
+    except (BackupError, CatalogueError, LockHeld, storage.StorageError, OSError) as error:
+        return _fail(error)
+    summary = {
+        "snapshot": str(made.path),
+        "bytes": made.size,
+        "sha256": made.sha256,
+        "revision": made.revision,
+        "keep_days": keep_days,
+        "withheld": dict(made.withheld),
+        "removed": [removed_path.name for removed_path in removed],
+        "abandoned_removed": len(abandoned),
+    }
+    sys.stdout.write(json.dumps(summary, sort_keys=True) + "\n")
+    return 0
+
+
+def _backup_verify(file: str) -> int:
+    from pathlib import Path
+
+    from ai_briefing.storage import database as storage
+    from ai_briefing.storage.backup import BackupError, verify
+
+    try:
+        found = verify(Path(file), storage.head_revision())
+    except (BackupError, storage.StorageError, OSError) as error:
+        return _fail(error)
+    summary = {
+        "snapshot": str(found.path),
+        "bytes": found.size,
+        "sha256": found.sha256,
+        "revision": found.revision,
+        "ok": True,
+    }
+    sys.stdout.write(json.dumps(summary, sort_keys=True) + "\n")
+    return 0
+
+
 def _run_day(
     database: str | None, date_text: str | None, timezone_text: str | None, replay: str | None
 ) -> int:
     from pathlib import Path
 
+    from ai_briefing.briefings.export import export_directory
     from ai_briefing.domain.enums import ModelTask
     from ai_briefing.llm.backends import AnthropicBackend, Backend, ReplayBackend
     from ai_briefing.llm.client import ModelClient
@@ -638,6 +733,7 @@ def _run_day(
                     timezone=timezone,
                     application_version=__version__,
                     configuration_hash=_configuration_hash(),
+                    export_to=export_directory(None, path),
                     log=JsonLog(clock=current_time),
                     clock=current_time,
                 )
@@ -667,7 +763,8 @@ def _run_day(
     return 0 if result.ok else 2
 
 
-def _doctor(database: str | None) -> int:
+def _doctor(database: str | None, as_json: bool = False) -> int:
+    from ai_briefing.briefings.export import export_directory
     from ai_briefing.llm.config import ModelsConfigError, load_models_config
     from ai_briefing.runtime import doctor
     from ai_briefing.sources.catalogue import CatalogueError, load_catalogue
@@ -691,9 +788,19 @@ def _doctor(database: str | None) -> int:
     except ModelsConfigError as error:
         config = None
         checks.append(doctor.Check("models", doctor.FAIL, str(error)[:200]))
+    if config is not None:
+        checks.append(doctor.check_api_key(config.provider.api_key_env))
+    checks.append(doctor.check_timezone(os.environ))
     database_check, usable = doctor.check_database(path)
     checks.append(database_check)
+    checks.append(doctor.check_data_directory(path))
     checks.append(doctor.check_disk(path))
+    exports = export_directory(None, path)
+    checks.append(doctor.check_export_directory(exports))
+    feedback = doctor.check_feedback_directory(os.environ)
+    if feedback is not None:
+        checks.append(feedback)
+    checks.append(doctor.check_export(exports, now))
     if usable:
         engine = storage.create_database_engine(path)
         try:
@@ -703,7 +810,7 @@ def _doctor(database: str | None) -> int:
                 checks.append(doctor.check_budget(engine, config.budget, now))
         finally:
             engine.dispose()
-    sys.stdout.write(doctor.render(checks))
+    sys.stdout.write(doctor.render_json(checks) if as_json else doctor.render(checks))
     return 1 if doctor.worst(checks) == doctor.FAIL else 0
 
 
@@ -787,10 +894,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _compare(args.database, args.date, args.timezone, args.again)
     if args.command == "retention" and args.retention_command == "purge":
         return _retention_purge(args.database)
+    if args.command == "backup" and args.backup_command == "verify":
+        return _backup_verify(args.file)
+    if args.command == "backup":
+        return _backup(args.database, args.to, args.keep_days)
     if args.command == "run":
         return _run_day(args.database, args.date, args.timezone, args.replay)
     if args.command == "doctor":
-        return _doctor(args.database)
+        return _doctor(args.database, args.json)
     if args.command == "budget" and args.budget_command == "status":
         return _budget_status(args.database, args.format)
     # No command given: show what the command is.

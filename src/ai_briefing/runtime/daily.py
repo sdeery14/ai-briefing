@@ -1,4 +1,5 @@
-"""The day's work as one run: collect, screen, fetch, assess, compose (RFC §9.3).
+"""The day's work as one run: collect, screen, fetch, assess, compose, export, purge
+(RFC §9.3).
 
 Each stage is a recorded job with the day in its key, so running the day twice adds
 nothing. A stage that fails is recorded and logged, and the stages after it still run on
@@ -16,12 +17,14 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
+from pathlib import Path
 
 from sqlalchemy import Engine
 from sqlalchemy.engine import Connection
 
 from ai_briefing.briefings import concept
-from ai_briefing.briefings.compose import Composed, compose, preview_stories
+from ai_briefing.briefings.compose import Composed, compose, latest_briefing, preview_stories
+from ai_briefing.briefings.export import ARCHIVE, LATEST, export, file_bytes
 from ai_briefing.domain.enums import BriefingVariant
 from ai_briefing.domain.records import Source
 from ai_briefing.editorial.process import Settings, assess, fetch_bodies, screen
@@ -33,7 +36,7 @@ from ai_briefing.storage import queries
 from ai_briefing.storage.jobs import run_job, utc_now
 from ai_briefing.storage.retention import purge
 
-STAGES = ("collect", "screen", "fetch-bodies", "assess", "briefing", "purge")
+STAGES = ("collect", "screen", "fetch-bodies", "assess", "briefing", "export", "purge")
 AFTER_FAILURE = "after-failure"
 
 
@@ -129,6 +132,60 @@ def compose_job(
     return made[0]
 
 
+def export_job(
+    engine: Engine,
+    directory: Path,
+    *,
+    local_date: date,
+    application_version: str,
+    configuration_hash: str,
+    clock: Callable[[], datetime] = utc_now,
+) -> tuple[Mapping[str, int], bool]:
+    """Write the day's latest stored briefing where a consumer reads it, as a recorded job.
+
+    Returns the counts and whether anything was written. Nothing is written when the day
+    has no stored briefing, or when the current file already is that briefing: the
+    previous file stays as it was. Like composing, the job has one record per day and
+    runs every time it is asked, so the record shows the latest attempt.
+    """
+    wrote: list[bool] = []
+
+    def work(connection: Connection, _job_run_id: int) -> Mapping[str, int]:
+        briefing = latest_briefing(connection, local_date, BriefingVariant.PIPELINE)
+        if briefing is None:
+            wrote.append(False)
+            return {"exported": 0, "version": 0}
+        content = dict(briefing.document())
+        wanted = file_bytes(content)
+        archived = directory / ARCHIVE / f"{content.get('briefing_id')}.json"
+        if _bytes(directory / LATEST) == wanted and _bytes(archived) == wanted:
+            # Already exported: the files are not touched.
+            wrote.append(False)
+            return {"exported": 0, "version": briefing.version}
+        export(content, directory)
+        wrote.append(True)
+        return {"exported": 1, "version": briefing.version}
+
+    outcome = run_job(
+        engine,
+        job="export",
+        idempotency_key=f"export:{local_date.isoformat()}",
+        application_version=application_version,
+        configuration_hash=configuration_hash,
+        work=work,
+        run_again=True,
+        clock=clock,
+    )
+    return outcome.counts, wrote[0]
+
+
+def _bytes(path: Path) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except OSError:
+        return None
+
+
 @dataclass
 class DayResult:
     day: str
@@ -154,6 +211,7 @@ def run_day(
     timezone: str,
     application_version: str,
     configuration_hash: str,
+    export_to: Path,
     log: JsonLog,
     clock: Callable[[], datetime] = utc_now,
 ) -> DayResult:
@@ -230,6 +288,18 @@ def run_day(
         result.briefing_status = composed.briefing.status.value
         return briefing_counts(composed), composed.created
 
+    def exporting() -> tuple[Mapping[str, int], bool]:
+        # Whatever is stored for the day: if composing failed just now, that is an
+        # earlier version or nothing, and the file a consumer reads is never made worse.
+        return export_job(
+            engine,
+            export_to,
+            local_date=local_date,
+            application_version=application_version,
+            configuration_hash=configuration_hash,
+            clock=clock,
+        )
+
     def purging() -> tuple[Mapping[str, int], bool]:
         # Last, so the day's work is never short of text the purge was about to remove.
         outcome = purge(
@@ -243,7 +313,9 @@ def run_day(
         return outcome.counts, outcome.ran
 
     for name, run in zip(
-        STAGES, (collecting, screening, fetching, assessing, composing, purging), strict=True
+        STAGES,
+        (collecting, screening, fetching, assessing, composing, exporting, purging),
+        strict=True,
     ):
         stage(name, run)
     log.event(
