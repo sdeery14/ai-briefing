@@ -135,7 +135,8 @@ def build_parser() -> argparse.ArgumentParser:
 
     run = commands.add_parser(
         "run",
-        help="run the day's jobs in order: collect, process, compose the briefing, purge",
+        help="run the day's jobs in order: collect, process, compose and export the "
+        "briefing, purge",
     )
     run.add_argument("--date", help="the local date to run for (default: today)")
     run.add_argument("--timezone", help=TIMEZONE_HELP)
@@ -597,6 +598,7 @@ def _run_day(
 ) -> int:
     from pathlib import Path
 
+    from ai_briefing.briefings.export import export_directory
     from ai_briefing.domain.enums import ModelTask
     from ai_briefing.llm.backends import AnthropicBackend, Backend, ReplayBackend
     from ai_briefing.llm.client import ModelClient
@@ -638,6 +640,7 @@ def _run_day(
                     timezone=timezone,
                     application_version=__version__,
                     configuration_hash=_configuration_hash(),
+                    export_to=export_directory(None, path),
                     log=JsonLog(clock=current_time),
                     clock=current_time,
                 )
