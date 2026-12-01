@@ -2,7 +2,7 @@
 
 This guide is for whoever changes the Home Assistant integration that sends the morning email, so that the email also carries the AI Briefing. That work happens in the Home System repository. Nothing in this repository reads, changes or deploys that one.
 
-It covers reading and rendering the briefing. The feedback page is not part of the first deployment (ADR-015) and is described at the end only so that nothing built now gets in its way.
+It covers reading and rendering the briefing, which is one of the two changes ADR-006 asks of the Home System. The other is the feedback page. This guide does not yet cover building it, because its contract (`feedback_event.v1`) is not published yet; the last section says what is known and when the page is required.
 
 The decisions behind this guide are [ADR-006](../adr/006-briefing-consumer.md) and [RFC v0.3](../rfc/AI-Briefing-RFC-v0.3.md) §8. Where this guide and those differ, they win.
 
@@ -149,8 +149,10 @@ From ADR-006 and the M2 exit criteria. The change in the Home System is done whe
 
 To check what AI Briefing itself makes of the current export, run `ai-briefing doctor` on its host: the `export` line applies this same rule and names the same reason.
 
-## Later: feedback
+## Feedback
 
-Not part of the first deployment. Until it exists, the email carries no feedback link.
+ADR-006 requires an authenticated feedback page, and M2 is not complete without it. Whether it must exist **before the first deployment** is a decision in progress: the accepted plan says yes, and ADR-015, proposed in pull request #58, would let it follow the first deployment. Until the owner merges that record, the accepted plan stands. Check `docs/adr/README.md` for ADR-015 before deciding the order of work.
 
-When it is built, the email will link to a page served by Home Assistant behind its login. Opening the page records nothing; pressing a control issues an authenticated `POST`, and Home Assistant writes one `feedback_event.v1` JSON file into a feedback directory that AI Briefing reads. The schema and fixtures for that contract will be published here when the feature is built. The only thing to keep in mind now is that the page will need each item's `briefing_id` and `item_id`.
+Either way, an email sent before the page exists carries no feedback link, and nothing in this guide's rendering depends on it.
+
+The design is fixed by ADR-006 and RFC §8.4. The email will link to a page served by Home Assistant behind its login. Opening the page records nothing; pressing a control issues an authenticated `POST`, and Home Assistant writes one `feedback_event.v1` JSON file into a feedback directory that AI Briefing reads. The schema and fixtures for that contract will be published here when the feature is built. The only thing to keep in mind now is that the page will need each item's `briefing_id` and `item_id`.
