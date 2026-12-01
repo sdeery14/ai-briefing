@@ -18,7 +18,7 @@ No implementation has started. Do not create GitHub issues or run `/round` until
 |---|---|---|
 | M0 | Repository safeguards, agent workflow, model and source configuration | Owner acceptance of the architecture |
 | M1 | A daily briefing and a baseline digest on the development machine | M0 items marked "before M1" |
-| M2 | Pi deployment, morning email, feedback, backup and restore | M1 gate (below); host verification |
+| M2 | Pi deployment, morning email, feedback, backup and restore | M1 build criteria and the deployment gate (below, as amended by [ADR-015](../adr/015-deploy-before-the-comparison-completes.md)); host verification |
 | M3 | Story grouping, corroboration, full policy, reassessment | M1 data; M2 running |
 | M4 | Prospective evaluation and quality improvement | M2 feedback path; several weeks of data |
 | M5 | Expanded discovery and targeted research | Gaps measured in M4 |
@@ -117,7 +117,7 @@ The thinnest slice that is safe to run against real sources and a paid API: feed
 | 1.7 | Daily run and operations: one command for the day's jobs, structured JSON logs, `doctor`, `budget status` | 1.6 | The day's run is one command; `budget status` equals the sum of recorded calls; re-running the day adds no rows |
 | 1.8 | Baseline digest and blind comparison: `baseline generate`, `compare`, `ComparisonJudgment` | 1.6 | Two unlabelled briefings are shown in random order; the choice and the hidden order are stored |
 
-**The 14-day comparison starts when 1.7 and 1.8 have merged.** Each day's record carries the prompt and policy hashes in force, so changes made during the window are visible in the exit report.
+**The 14-day comparison starts when 1.7 and 1.8 have merged.** Each day's record carries the prompt and policy hashes in force, so changes made during the window are visible in the exit report. Under [ADR-015](../adr/015-deploy-before-the-comparison-completes.md) the comparison no longer has to finish before deployment: it runs on the deployed system.
 
 ### Stage C — harden around the running system (issues 1.9 to 1.12)
 
@@ -150,6 +150,8 @@ Issues 1.5, 1.6, 1.8, 1.10 and 1.11 include prompts, policy or model configurati
 9. Each of those days has a recorded blind preference.
 10. The M1 exit report is written and the owner has decided how to proceed.
 
+Criteria 8 to 10 still complete M1 and still decide whether the pipeline is kept or simplified. They are no longer a condition of deployment ([ADR-015](../adr/015-deploy-before-the-comparison-completes.md)).
+
 ### M1 exit report
 
 Short, written by the owner with agent help:
@@ -158,15 +160,15 @@ Short, written by the owner with agent help:
 - Preference tally against the baseline, with the count and an interval.
 - Observed failure types: duplicates, misgrouped stories, weak evidence, misses the owner noticed.
 - Results of the grouping trial and the variability check.
-- A recommendation: proceed to M2, or simplify first if the baseline is preferred.
+- A recommendation: keep the pipeline, or simplify it if the baseline is preferred. If preferences were recorded after the owner had read that morning's email, say so.
 
 ### What may overlap, and what may not
 
 | Activity | May begin | Condition |
 |---|---|---|
-| M2 preparation in this repository (image build, Compose and timer units, backup command, feedback schema and ingestion, tracer, consumer guide) | Once build criteria 1–7 pass and the comparison is running | Nothing is deployed or run on the Pi |
+| M2 preparation in this repository (image build, Compose and timer units, backup command, feedback schema and ingestion, tracer, consumer guide) | Once build criteria 1–7 pass | Nothing is deployed or run on the Pi |
 | Host checks 0.11–0.13 | Any time | Owner-performed |
-| **M2 deployment to the Pi** | Only when the owner authorises it | All ten M1 criteria pass, including the completed comparison and the owner's decision to proceed; and the deployment safeguards in the M2 gate pass |
+| **M2 deployment to the Pi** | Only when the owner authorises it | M1 build criteria 1–7 pass and the deployment safeguards in the M2 gate pass (ADR-015). The comparison continues after deployment |
 
 ---
 
@@ -174,7 +176,9 @@ Short, written by the owner with agent help:
 
 **Goal:** the briefing arrives in the existing 07:00 email, feedback flows back, and the data survives a disk failure.
 
-### Preparation (may overlap the M1 comparison)
+### Preparation
+
+The issues are in the `M2 Delivery` GitHub milestone. Needed before the first deployment: the image, the Compose project and timers, the `doctor` preflight, the backup command and the consumer guide. The rest may follow it (ADR-015).
 
 - ARM64 container image built in CI; Compose project; systemd timer units; resource limits; deployment guide.
 - Host preflight checks in `doctor`.
@@ -189,11 +193,11 @@ Short, written by the owner with agent help:
 
 The owner authorises deployment only when all of these hold:
 
-1. M1 criteria 1–10 pass and the owner has decided to proceed.
+1. M1 build criteria 1–7 pass. Criteria 8–10 (the 14-day comparison and its exit report) are not required: [ADR-015](../adr/015-deploy-before-the-comparison-completes.md).
 2. Host inventory recorded (0.11) and the data directory is on reliable storage, not the boot microSD (Q1).
 3. An off-device backup destination exists (Q2) and a restore from it has succeeded.
 4. MLflow client compatibility is known (0.12), or tracing is left disabled.
-5. Email placement (Q4) and feedback authentication (Q5) are decided.
+5. Email placement (Q4) is decided. Feedback authentication (Q5) is decided before the feedback page is built; until then the email carries no feedback link.
 
 ### Deployment
 
@@ -208,6 +212,8 @@ The owner authorises deployment only when all of these hold:
 4. A restore from the off-device backup onto a clean directory passes `doctor`.
 5. A job with tracing enabled completes with the MLflow server stopped.
 6. The container stays within its memory limit for a week.
+
+Criteria 3 and 5 depend on the feedback path and the tracer, which may be built after the first deployment (ADR-015). M2 is complete when all six hold.
 
 ---
 
