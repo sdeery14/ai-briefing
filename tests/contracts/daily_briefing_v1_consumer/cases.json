@@ -1,0 +1,111 @@
+{
+  "_comment": "What a consumer does with an export file at a given moment (RFC v0.3 section 8.3, rule 1). 'file' is relative to tests/contracts, or null when there is no file. 'now' is the consumer's clock. 'outcome' is render or omit; 'reason' says why. Every valid/ and invalid/ file in daily_briefing_v1/manifest.json is also a case, at the moment in 'default_now': a valid file is rendered unless its status is empty, and an invalid file is omitted as invalid. All content is synthetic and may be reused under the repository's Apache-2.0 licence.",
+  "default_now": "2026-11-19T12:00:00Z",
+  "cases": [
+    {
+      "name": "today's briefing",
+      "file": "daily_briefing_v1/valid/ready_typical.json",
+      "now": "2026-11-19T12:00:00Z",
+      "outcome": "render",
+      "reason": "accepted"
+    },
+    {
+      "name": "a degraded briefing is still shown, with its reasons",
+      "file": "daily_briefing_v1/valid/degraded.json",
+      "now": "2026-11-19T12:00:00Z",
+      "outcome": "render",
+      "reason": "accepted"
+    },
+    {
+      "name": "text that looks like markup is valid data and is shown escaped",
+      "file": "daily_briefing_v1/valid/ready_text_with_markup.json",
+      "now": "2026-11-19T12:00:00Z",
+      "outcome": "render",
+      "reason": "accepted"
+    },
+    {
+      "name": "an empty briefing is left out",
+      "file": "daily_briefing_v1/valid/empty.json",
+      "now": "2026-11-19T12:00:00Z",
+      "outcome": "omit",
+      "reason": "empty"
+    },
+    {
+      "name": "no export file",
+      "file": null,
+      "now": "2026-11-19T12:00:00Z",
+      "outcome": "omit",
+      "reason": "missing"
+    },
+    {
+      "name": "yesterday's briefing, the next morning",
+      "file": "daily_briefing_v1/valid/ready_typical.json",
+      "now": "2026-11-20T12:00:00Z",
+      "outcome": "omit",
+      "reason": "stale"
+    },
+    {
+      "name": "a briefing from last week",
+      "file": "daily_briefing_v1/valid/ready_typical.json",
+      "now": "2026-11-26T12:00:00Z",
+      "outcome": "omit",
+      "reason": "stale"
+    },
+    {
+      "name": "late evening in the briefing's time zone is still the same day, though UTC has moved on",
+      "file": "daily_briefing_v1/valid/ready_typical.json",
+      "now": "2026-11-20T04:30:00Z",
+      "outcome": "render",
+      "reason": "accepted"
+    },
+    {
+      "name": "just after midnight in the briefing's time zone it is stale",
+      "file": "daily_briefing_v1/valid/ready_typical.json",
+      "now": "2026-11-20T05:00:00Z",
+      "outcome": "omit",
+      "reason": "stale"
+    },
+    {
+      "name": "a briefing dated tomorrow in its own time zone",
+      "file": "daily_briefing_v1/valid/ready_typical.json",
+      "now": "2026-11-19T03:00:00Z",
+      "outcome": "omit",
+      "reason": "future"
+    },
+    {
+      "name": "a file cut off part-way, as a failed write would leave it",
+      "file": "daily_briefing_v1_consumer/truncated.json",
+      "now": "2026-11-19T12:00:00Z",
+      "outcome": "omit",
+      "reason": "not_json"
+    },
+    {
+      "name": "a link that is not http or https",
+      "file": "daily_briefing_v1/invalid/evidence_url_javascript.json",
+      "now": "2026-11-19T12:00:00Z",
+      "outcome": "omit",
+      "reason": "invalid"
+    },
+    {
+      "name": "a field the contract does not define",
+      "file": "daily_briefing_v1/invalid/unknown_top_level_field.json",
+      "now": "2026-11-19T12:00:00Z",
+      "outcome": "omit",
+      "reason": "invalid"
+    },
+    {
+      "name": "a date that is not a calendar date",
+      "file": "daily_briefing_v1/invalid/local_date_not_a_date.json",
+      "now": "2026-11-19T12:00:00Z",
+      "outcome": "omit",
+      "reason": "invalid"
+    },
+    {
+      "name": "another version of the contract",
+      "file": "daily_briefing_v1/invalid/wrong_schema_version.json",
+      "now": "2026-11-19T12:00:00Z",
+      "outcome": "omit",
+      "reason": "invalid"
+    }
+  ]
+}
