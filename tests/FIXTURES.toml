@@ -17,7 +17,7 @@ schema = "fixtures.v1"
 [[fixtures]]
 origin = "synthetic"
 licence = "Apache-2.0"
-note = "Briefing documents written by hand to exercise the daily_briefing.v1 contract, and the list of which are valid. Every source, title and address in them is invented."
+note = "Briefing documents written by hand to exercise the daily_briefing.v1 contract, the list of which are valid, the cases a consumer is tested against, and one document cut off part-way. Every source, title and address in them is invented."
 files = [
     "tests/contracts/daily_briefing_v1/invalid/concept_note_too_long.json",
     "tests/contracts/daily_briefing_v1/invalid/concept_note_without_a_story.json",
@@ -57,6 +57,8 @@ files = [
     "tests/contracts/daily_briefing_v1/valid/ready_text_with_markup.json",
     "tests/contracts/daily_briefing_v1/valid/ready_typical.json",
     "tests/contracts/daily_briefing_v1/valid/ready_watchlist_only.json",
+    "tests/contracts/daily_briefing_v1_consumer/cases.json",
+    "tests/contracts/daily_briefing_v1_consumer/truncated.json",
 ]
 
 [[fixtures]]
