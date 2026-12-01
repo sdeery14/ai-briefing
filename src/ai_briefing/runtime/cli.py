@@ -133,6 +133,23 @@ def build_parser() -> argparse.ArgumentParser:
     )
     purge.add_argument("--database", help=DATABASE_HELP)
 
+    backup = commands.add_parser(
+        "backup", help="write a consistent snapshot of the database, or check one"
+    )
+    backup.add_argument("--to", metavar="DIR", help="the directory to write the snapshot into")
+    backup.add_argument(
+        "--keep",
+        metavar="N",
+        type=int,
+        help="afterwards, remove all but the newest N snapshots this command wrote in DIR",
+    )
+    backup.add_argument("--database", help=DATABASE_HELP)
+    backup_commands = backup.add_subparsers(dest="backup_command", metavar="action")
+    verify = backup_commands.add_parser(
+        "verify", help="check that a snapshot is whole and at this version's schema"
+    )
+    verify.add_argument("file", metavar="FILE", help="the snapshot to check")
+
     run = commands.add_parser(
         "run",
         help="run the day's jobs in order: collect, process, compose the briefing, purge",
@@ -593,6 +610,60 @@ def _retention_purge(database: str | None) -> int:
     return 0
 
 
+def _backup(database: str | None, directory: str | None, keep: int | None) -> int:
+    """Write a checked snapshot. The live database is only read."""
+    from pathlib import Path
+
+    from ai_briefing.storage import database as storage
+    from ai_briefing.storage.backup import BackupError, prune, snapshot
+    from ai_briefing.storage.lock import LockHeld, job_lock
+
+    path = storage.database_path(database)
+    try:
+        if not directory:
+            raise BackupError("say where to write the snapshot with --to DIR")
+        if keep is not None and keep < 1:
+            raise BackupError("--keep must be at least 1")
+        if not path.is_file():
+            raise BackupError(f"{path} does not exist")
+        # Under the job lock, so no job is part-way through writing.
+        with job_lock(path):
+            made = snapshot(path, Path(directory), current_time(), storage.head_revision())
+            removed = prune(Path(directory), keep) if keep is not None else []
+    except (BackupError, LockHeld, storage.StorageError, OSError) as error:
+        return _fail(error)
+    summary = {
+        "snapshot": str(made.path),
+        "bytes": made.size,
+        "sha256": made.sha256,
+        "revision": made.revision,
+        "removed": [removed_path.name for removed_path in removed],
+    }
+    sys.stdout.write(json.dumps(summary, sort_keys=True) + "\n")
+    return 0
+
+
+def _backup_verify(file: str) -> int:
+    from pathlib import Path
+
+    from ai_briefing.storage import database as storage
+    from ai_briefing.storage.backup import BackupError, verify
+
+    try:
+        found = verify(Path(file), storage.head_revision())
+    except (BackupError, storage.StorageError, OSError) as error:
+        return _fail(error)
+    summary = {
+        "snapshot": str(found.path),
+        "bytes": found.size,
+        "sha256": found.sha256,
+        "revision": found.revision,
+        "ok": True,
+    }
+    sys.stdout.write(json.dumps(summary, sort_keys=True) + "\n")
+    return 0
+
+
 def _run_day(
     database: str | None, date_text: str | None, timezone_text: str | None, replay: str | None
 ) -> int:
@@ -799,6 +870,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _compare(args.database, args.date, args.timezone, args.again)
     if args.command == "retention" and args.retention_command == "purge":
         return _retention_purge(args.database)
+    if args.command == "backup" and args.backup_command == "verify":
+        return _backup_verify(args.file)
+    if args.command == "backup":
+        return _backup(args.database, args.to, args.keep)
     if args.command == "run":
         return _run_day(args.database, args.date, args.timezone, args.replay)
     if args.command == "doctor":
