@@ -1,0 +1,120 @@
+name: Image
+
+# Builds the container image for linux/arm64 (ADR-008, RFC §9.3) and checks that it runs.
+#
+# On a pull request: build and smoke test only. Nothing is pushed, and the token is
+# read-only, so this is safe for pull requests from forks.
+#
+# On a push to main: the same build and smoke test, then the image is pushed to GitHub
+# Container Registry, tagged with the commit SHA and nothing else. There is no `latest`
+# tag: the owner pulls a pinned version by hand (ADR-008). Nothing here deploys anything.
+#
+# The jobs run on GitHub's arm64 runner, so the image is built and run natively, with no
+# emulation. Only `docker` and `actions/checkout` are used.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ai-briefing:smoke
+
+jobs:
+  image:
+    name: Image (linux/arm64)
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      packages: write # used only by the last step, which runs only on a push to main
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build
+        env:
+          REVISION: ${{ github.sha }}
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          set -euo pipefail
+          docker build \
+            --label "org.opencontainers.image.revision=${REVISION}" \
+            --label "org.opencontainers.image.source=${SOURCE}" \
+            --label "org.opencontainers.image.licenses=Apache-2.0" \
+            --tag "${IMAGE}" .
+          test "$(docker image inspect "${IMAGE}" --format '{{.Os}}/{{.Architecture}}')" = "linux/arm64"
+
+      - name: The image holds no data, key or local settings, and does not run as root
+        run: |
+          set -euo pipefail
+          test "$(docker run --rm --entrypoint id "${IMAGE}" -u)" = "10001"
+          # As root, and only here, so that every directory can be searched.
+          found="$(docker run --rm --user 0 --network none --entrypoint find "${IMAGE}" / -xdev \
+            \( -name '.env' -o -name '*.env' -o -name '*.sqlite3*' -o -name 'latest.json' \) -print)"
+          if [ -n "${found}" ]; then
+            echo "unexpected files in the image:"; echo "${found}"; exit 1
+          fi
+
+      # No network, a read-only root filesystem, no capabilities: the conditions the
+      # deployed container runs under, with networking removed as well. With no network
+      # every source fails to fetch, which must not fail the day: the result is a valid,
+      # empty briefing. Model replay is covered by the test suite, not here, because
+      # nothing is collected for a model to read.
+      - name: Smoke test, offline and locked down
+        run: |
+          set -euo pipefail
+          mkdir -p smoke/data smoke/export
+          chmod 0777 smoke/data smoke/export # the container's user is not the runner's
+          briefing() {
+            docker run --rm --network none --read-only --tmpfs /tmp \
+              --cap-drop ALL --security-opt no-new-privileges \
+              -v "$PWD/smoke/data:/data" -v "$PWD/smoke/export:/export" \
+              -v "$PWD/tests/pipeline/recorded:/recorded:ro" \
+              "${IMAGE}" "$@"
+          }
+          briefing --version
+          briefing db upgrade
+          briefing run --replay /recorded > smoke/run.json
+          briefing briefing export
+          briefing budget status
+          python3 - <<'PY'
+          import json
+          run = json.load(open("smoke/run.json"))
+          assert run["ok"] is True and run["failed"] == {}, run
+          assert run["briefing_status"] == "empty", run
+          assert run["stages"]["collect"]["sources_fetched"] == 0, run
+          latest = json.load(open("smoke/export/latest.json"))
+          assert latest["schema_version"] == "daily_briefing.v1", latest
+          assert latest["status"] == "empty" and latest["stories"] == [], latest
+          print("offline day:", run["briefing_id"], latest["status"])
+          PY
+          # Running the day again adds nothing.
+          briefing run --replay /recorded > smoke/again.json
+          python3 -c "import json; r = json.load(open('smoke/again.json')); assert r['ok'] and r['already_run'], r"
+
+      - name: Push to GitHub Container Registry
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+          REVISION: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          target="ghcr.io/${GITHUB_REPOSITORY,,}:${REVISION}"
+          echo "${GITHUB_TOKEN}" | docker login ghcr.io --username "${ACTOR}" --password-stdin
+          docker tag "${IMAGE}" "${target}"
+          docker push "${target}"
+          docker logout ghcr.io
+          {
+            echo "### Image"
+            echo "Pushed \`${target}\` (linux/arm64)."
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,15 @@
+# Nothing enters the build context unless it is named here. That keeps the database, the
+# export, local settings and anything else in a working tree out of the image.
+*
+!pyproject.toml
+!uv.lock
+!README.md
+!src
+!migrations
+!schemas
+!config
+**/__pycache__
+**/*.py[cod]
+**/.env
+**/*.env
+**/*.sqlite3*
