@@ -518,8 +518,14 @@ def test_doctor_checks_the_database_and_the_disk(tmp_path: Path, engine: Engine)
 
 
 def test_the_doctor_command_passes_after_a_day_and_fails_without_a_database(
-    cli_day: list[str], capsys: pytest.CaptureFixture[str]
+    cli_day: list[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
+    # Doctor now checks that a key can be found (issue 2.3), so this host has one.
+    monkeypatch.setenv("ANTHROPIC_API_KEY", FAKE_KEY)
+    monkeypatch.setenv("AI_BRIEFING_ENV_FILE", str(tmp_path / "no-such.env"))
     assert cli.main(["doctor", *cli_day]) == 1  # no database yet
     out = capsys.readouterr().out
     assert "fail  database" in out
