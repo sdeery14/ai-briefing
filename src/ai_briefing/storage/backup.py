@@ -51,6 +51,13 @@ STAMP = "%Y%m%dT%H%M%SZ"
 # Only files with exactly this shape were written by this command, and only they are
 # ever removed by it. The name says when the snapshot was taken and when it expires.
 SNAPSHOT_NAME = re.compile(r"ai_briefing-(\d{8}T\d{6}Z)-until-(\d{8}T\d{6}Z)\.sqlite3")
+# The working files of a snapshot being made: the raw copy, the rebuilt file, and
+# SQLite's own companions to either. The raw copy holds text the finished snapshot will
+# not, so one left behind by a run that was killed must not stay.
+WORKING_NAME = re.compile(
+    r"\.ai_briefing-\d{8}T\d{6}Z-until-\d{8}T\d{6}Z\.sqlite3\.\d+(\.copy)?\.tmp"
+    r"(-journal|-wal|-shm)?"
+)
 # Expired snapshots are removed by the next run, which is at most about a day later.
 # Text that would expire in that gap is left out as well.
 GRACE = timedelta(days=1)
@@ -209,10 +216,30 @@ def prune(directory: Path, now: datetime) -> list[Path]:
     """Remove the snapshots this command wrote whose own expiry has come, and return the
     ones removed. Each snapshot is judged by the expiry in its name, never by the
     lifetime of the run doing the removing. Any other file is left alone."""
-    removed = []
+    removed: list[Path] = []
+    if not directory.is_dir():
+        return removed
     for path in sorted(directory.iterdir()):
         expires = expires_at(path.name)
         if expires is not None and path.is_file() and now >= expires:
+            path.unlink()
+            removed.append(path)
+    return removed
+
+
+def clear_abandoned(directory: Path) -> list[Path]:
+    """Remove working files left by a snapshot that was interrupted, and return them.
+
+    A run that is killed cannot tidy up after itself, and its raw copy holds text that
+    was still to be left out. The caller holds the job lock, so no snapshot of this
+    database is being made now and every working file found is abandoned. Use one
+    snapshot directory per database.
+    """
+    removed: list[Path] = []
+    if not directory.is_dir():
+        return removed
+    for path in sorted(directory.iterdir()):
+        if WORKING_NAME.fullmatch(path.name) and path.is_file():
             path.unlink()
             removed.append(path)
     return removed

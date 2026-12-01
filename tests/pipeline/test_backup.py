@@ -429,7 +429,92 @@ def test_the_backup_command_writes_a_snapshot_and_says_what_it_wrote(
         "keep_days": 14,
         "withheld": {"bodies_withheld": 0, "requests_withheld": 0},
         "removed": [],
+        "abandoned_removed": 0,
     }
+
+
+def test_expired_snapshots_are_removed_even_when_a_new_one_cannot_be_made(
+    host: list[str],
+    a_day: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    target = tmp_path / "backups"
+    expired = snap(a_day, target, now=NOW - 20 * DAYS)
+    current = snap(a_day, target, now=NOW - 2 * DAYS)
+
+    def full(*_args: Any, **_kwargs: Any) -> Snapshot:
+        raise BackupError("the snapshot was not made: OSError")
+
+    monkeypatch.setattr(backup, "snapshot", full)
+    assert cli.main(["backup", "--to", str(target), *host]) == 1
+    assert "was not made" in capsys.readouterr().err
+    # The disk is full and no snapshot was written, and the expired one is gone all the
+    # same. The one still inside its lifetime stays.
+    assert files(target) == [current.path.name]
+    assert not expired.path.exists()
+
+
+def working_files(target: Path, pid: int = 4242) -> list[Path]:
+    """What a backup killed part-way through leaves behind."""
+    stem = f".ai_briefing-20261101T031500Z-until-20261115T031500Z.sqlite3.{pid}"
+    names = [f"{stem}.copy.tmp", f"{stem}.copy.tmp-wal", f"{stem}.copy.tmp-shm", f"{stem}.tmp"]
+    names.append(f"{stem}.tmp-journal")
+    target.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        (target / name).write_bytes(b"raw copy holding " + SECRET_TEXT)
+    return [target / name for name in names]
+
+
+def test_working_copies_abandoned_by_an_interrupted_backup_are_removed(
+    host: list[str], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    target = tmp_path / "backups"
+    abandoned = working_files(target)
+    not_ours = [".gitkeep", ".ai_briefing-notes.tmp", "ai_briefing-x.sqlite3.4242.copy.tmp"]
+    for name in not_ours:
+        (target / name).write_text("someone else's file", encoding="utf-8")
+    assert cli.main(["backup", "--to", str(target), *host]) == 0
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["abandoned_removed"] == len(abandoned) == 5
+    assert not [path for path in abandoned if path.exists()]
+    assert files(target) == sorted([Path(summary["snapshot"]).name, *not_ours])
+    # Nothing in the directory holds the text the abandoned copy held past its time.
+    assert summary["removed"] == []
+
+
+def test_abandoned_working_copies_are_removed_even_when_a_new_snapshot_fails(
+    host: list[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    target = tmp_path / "backups"
+    working_files(target)
+
+    def full(*_args: Any, **_kwargs: Any) -> Snapshot:
+        raise BackupError("the snapshot was not made: OSError")
+
+    monkeypatch.setattr(backup, "snapshot", full)
+    assert cli.main(["backup", "--to", str(target), *host]) == 1
+    capsys.readouterr()
+    assert files(target) == []
+
+
+def test_a_snapshot_being_made_is_not_mistaken_for_an_abandoned_one(
+    a_day: Path, tmp_path: Path
+) -> None:
+    # The finished snapshot's own name is never a working name, and clearing a directory
+    # that does not exist, or holds only snapshots, removes nothing.
+    assert backup.clear_abandoned(tmp_path / "absent") == []
+    assert backup.prune(tmp_path / "absent", NOW) == []
+    made = snap(a_day, tmp_path / "backups")
+    assert backup.clear_abandoned(tmp_path / "backups") == []
+    assert made.path.is_file()
+    assert backup.WORKING_NAME.fullmatch(made.path.name) is None
+    (tmp_path / "backups" / f".{made.path.name}.77.copy.tmp").mkdir()  # a directory
+    assert backup.clear_abandoned(tmp_path / "backups") == []
 
 
 def test_a_restored_snapshot_in_a_clean_directory_passes_doctor(

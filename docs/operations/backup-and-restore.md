@@ -46,16 +46,18 @@ ai-briefing backup --to /srv/ai-briefing/backup
 What it does:
 
 1. Takes the job lock, so no job is part-way through writing. If a job is running it refuses and exits 1; run it again later.
-2. Copies a consistent view of the database with SQLite's online backup. This is safe in WAL mode and while something is reading.
-3. Removes from the copy the text that would expire during the snapshot's lifetime, and rebuilds the file so that text is not left in unused pages.
-4. Checks the copy: `PRAGMA integrity_check`, and that it is at this version's schema revision.
-5. Only then renames it into place as `ai_briefing-<taken>-until-<expires>.sqlite3`, both times in UTC. A failed backup leaves nothing behind.
-6. Removes the snapshots it wrote in that directory whose own expiry has come. It never removes any other file.
+2. Removes the snapshots it wrote in that directory whose own expiry has come, and any working files left by an earlier run that was interrupted. This happens first, so it still happens when the disk is too full to make a new snapshot. It never removes any other file.
+3. Copies a consistent view of the database with SQLite's online backup. This is safe in WAL mode and while something is reading.
+4. Removes from the copy the text that would expire during the snapshot's lifetime, and rebuilds the file so that text is not left in unused pages.
+5. Checks the copy: `PRAGMA integrity_check`, and that it is at this version's schema revision.
+6. Only then renames it into place as `ai_briefing-<taken>-until-<expires>.sqlite3`, both times in UTC. A failed backup leaves nothing behind.
 7. Prints one line of JSON: the snapshot's path, size, SHA-256, schema revision, the lifetime in days, how much was left out, and the names it removed.
 
 `--keep-days N` sets the lifetime of the snapshot being made (default 14). A shorter lifetime leaves less out of each snapshot and gives fewer nights to go back to. Changing it affects new snapshots only.
 
 The snapshot needs free space in the snapshot directory of about twice the database's size while it is being written.
+
+Use one snapshot directory per database, and put nothing else there whose name begins `.ai_briefing-`.
 
 The live database is only read. The snapshot is a single ordinary file with no `-wal` or `-shm` companion.
 

@@ -620,7 +620,7 @@ def _backup(database: str | None, directory: str | None, keep_days: int) -> int:
 
     from ai_briefing.sources.catalogue import CatalogueError, load_catalogue
     from ai_briefing.storage import database as storage
-    from ai_briefing.storage.backup import BackupError, prune, snapshot
+    from ai_briefing.storage.backup import BackupError, clear_abandoned, prune, snapshot
     from ai_briefing.storage.lock import LockHeld, job_lock
 
     path = storage.database_path(database)
@@ -631,10 +631,16 @@ def _backup(database: str | None, directory: str | None, keep_days: int) -> int:
             raise BackupError("--keep-days must be at least 1")
         if not path.is_file():
             raise BackupError(f"{path} does not exist")
+        if Path(directory).resolve() == path.resolve().parent:
+            raise BackupError("the snapshot directory must not be the database's own directory")
         catalogue = load_catalogue()
         keep_for, now = timedelta(days=keep_days), current_time()
         # Under the job lock, so no job is part-way through writing.
         with job_lock(path):
+            # First, and whether or not a new snapshot can be made: a full disk must not
+            # stop expired snapshots, or an interrupted run's working copy, being removed.
+            removed = prune(Path(directory), now)
+            abandoned = clear_abandoned(Path(directory))
             made = snapshot(
                 path,
                 Path(directory),
@@ -643,7 +649,6 @@ def _backup(database: str | None, directory: str | None, keep_days: int) -> int:
                 keep_for=keep_for,
                 expected_revision=storage.head_revision(),
             )
-            removed = prune(Path(directory), now)
     except (BackupError, CatalogueError, LockHeld, storage.StorageError, OSError) as error:
         return _fail(error)
     summary = {
@@ -654,6 +659,7 @@ def _backup(database: str | None, directory: str | None, keep_days: int) -> int:
         "keep_days": keep_days,
         "withheld": dict(made.withheld),
         "removed": [removed_path.name for removed_path in removed],
+        "abandoned_removed": len(abandoned),
     }
     sys.stdout.write(json.dumps(summary, sort_keys=True) + "\n")
     return 0
