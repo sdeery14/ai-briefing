@@ -2,13 +2,13 @@
 
 AI Briefing collects developments in AI, machine learning, data science and software engineering from a small set of curated sources, assesses them on evidence, and prepares a short daily briefing. One Python package, run as short scheduled jobs, with SQLite as the system of record.
 
-The specification is [RFC v0.3](docs/rfc/AI-Briefing-RFC-v0.3.md). The decisions that bind it are the accepted [ADRs 001–014](docs/adr/README.md). The order of work is the [milestone plan](docs/planning/milestones.md). Read the ADR an issue concerns before changing anything.
+The specification is [RFC v0.3](docs/rfc/AI-Briefing-RFC-v0.3.md). The decisions that bind it are the accepted [ADRs 001–015](docs/adr/README.md). The order of work is the [milestone plan](docs/planning/milestones.md). Read the ADR an issue concerns before changing anything.
 
 These instructions apply to every coding agent and reviewer working in this repository.
 
 ## Current state
 
-**The application package exists but does nothing yet.** `src/ai_briefing` holds the empty module packages from RFC §3.3 and an `ai-briefing` command that offers only `--help` and `--version` (M1 issue 1.1). No collection, storage, model call or briefing is implemented; each arrives with its own M1 issue. Alongside it is the development tooling: CI that lints, type-checks and tests the package and the repository's own scripts, an offline guard for tests, a secret scan, and a merge-eligibility report. The ruleset on `main` and Codex review are configured by the owner and may not be in place yet; see [repository safeguards](docs/operations/repository-safeguards.md).
+**The M1 application is built and runs on a development machine.** `src/ai_briefing` collects from the approved sources, stores to SQLite, assesses with the model inside the budget, applies the editorial policy, and composes and exports a daily briefing; it also generates the baseline digest and records blind comparisons. Nothing is deployed: the container image, timers, backup and the Home Assistant consumer contract are M2 work, and deployment does not wait for the 14-day comparison (ADR-015). Alongside the application is the development tooling: CI that lints, type-checks and tests the package and the repository's own scripts, an offline guard for tests, a secret scan, and a merge-eligibility report. The ruleset on `main` and Codex review are configured by the owner and may not be in place yet; see [repository safeguards](docs/operations/repository-safeguards.md).
 
 Where this file describes tooling, it says whether the tooling exists. Do not report a command as run, or a check as passed, unless it exists and you ran it.
 
@@ -118,7 +118,7 @@ Do not edit a protected path as a side effect of other work. If an issue seems t
 
 ## Commands
 
-These work today and are what CI runs. They cover the package in `src/` and the development tooling in `scripts/` and `tests/`.
+These work today and are what CI runs. They cover the package in `src/` and the development tooling in `scripts/` and `tests/`. CI also runs `uv run python scripts/check_fixtures.py`.
 
 ```sh
 uv sync --locked --group dev
@@ -129,7 +129,7 @@ uv run pytest
 uv run ai-briefing --help
 ```
 
-`uv sync` installs the package into the project environment, which is what provides the `ai-briefing` command. It has no subcommands yet.
+`uv sync` installs the package into the project environment, which is what provides the `ai-briefing` command; `ai-briefing --help` lists its subcommands.
 
 Tests run with the offline guard on: any network access other than loopback raises `NetworkAccessBlocked`. CI pins `uv` 0.9.9; use the same version when changing `uv.lock`.
 
