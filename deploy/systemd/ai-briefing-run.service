@@ -9,8 +9,8 @@ Wants=network-online.target
 
 [Service]
 Type=oneshot
-# One AI Briefing job at a time on this host. If another is running, this one does
-# not start: flock says so in the journal and exits 75, which is a clean skip, not a failure.
-ExecStart=/usr/bin/flock --verbose --nonblock --conflict-exit-code 75 /run/lock/ai-briefing.lock /usr/bin/docker compose --file /etc/ai-briefing/compose.yaml --env-file /etc/ai-briefing/ai-briefing.env run --rm -T ai-briefing run
-SuccessExitStatus=75
+# One AI Briefing job at a time on this host. The morning run waits up to 10 minutes for
+# a collection or snapshot that is running, so a run caught up after downtime is not lost
+# to one that started beside it. If the wait runs out it fails, and the failure shows.
+ExecStart=/usr/bin/flock --verbose --timeout 600 --conflict-exit-code 75 /run/lock/ai-briefing.lock /usr/bin/docker compose --file /etc/ai-briefing/compose.yaml --env-file /etc/ai-briefing/ai-briefing.env run --rm -T ai-briefing run
 TimeoutStartSec=45min

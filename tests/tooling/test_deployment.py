@@ -219,14 +219,21 @@ def test_each_service_runs_one_short_lived_container_under_the_host_lock(
     assert " /run/lock/ai-briefing.lock /usr/bin/docker " in start
     assert "TimeoutStartSec" in service
     assert "Restart" not in service
-    if job == "backup":
-        # A snapshot waits for a running job and then fails; it is never skipped.
-        assert "--timeout 900" in start
-        assert "SuccessExitStatus" not in service
-    else:
+    if job == "collect":
         # Another job running is a clean skip, and only that: flock's own exit status.
+        # Nothing is lost: the next collection, or the morning run, fetches the same items.
         assert "--nonblock --conflict-exit-code 75" in start
         assert service["SuccessExitStatus"] == "75"
+    else:
+        # The morning run and the snapshot wait for a running job, and fail if the wait
+        # runs out. Neither is ever skipped: after downtime the persistent timers fire
+        # together, and a skipped morning run would not be tried again until tomorrow.
+        wait = {"run": 600, "backup": 900}[job]
+        assert f"--timeout {wait} --conflict-exit-code 75" in start
+        assert "--nonblock" not in start
+        assert "SuccessExitStatus" not in service
+        # The wait fits inside the unit's own time limit with room for the job.
+        assert service["TimeoutStartSec"] == {"run": "45min", "backup": "30min"}[job]
 
 
 @pytest.mark.parametrize("path", UNITS, ids=lambda path: path.name)

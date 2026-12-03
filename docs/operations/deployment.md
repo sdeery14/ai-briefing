@@ -171,9 +171,15 @@ Expect `verify` to print nothing and three timers with their next times:
 
 The consumer sends at 07:00 and reads whatever export is current then.
 
-**Jobs never overlap.** Each unit takes a host lock before it starts a container. If a job is already running, `collect` and `run` do not start: the journal says `flock: failed to get lock`, the unit exits 75 and systemd counts that as success, a clean skip. The backup waits up to 15 minutes instead, then fails, because a night without a snapshot should be noticed. The application has its own lock on the database as well, so a job you start by hand while a timer's job is running is refused with exit 1.
+**Jobs never overlap.** Each unit takes a host lock before it starts a container. What happens when another job holds it:
 
-**Missed runs.** The timers are persistent: if the host was off at the scheduled time, each job runs once at the next boot.
+- `collect` does not start. The journal says `flock: failed to get lock`, the unit exits 75 and systemd counts that as success, a clean skip. The next collection, or the morning run, fetches the same items.
+- `run` waits up to 10 minutes, then fails. It is never skipped, so a morning run caught up after downtime is not lost to a collection that started beside it.
+- `backup` waits up to 15 minutes, then fails, because a night without a snapshot should be noticed.
+
+The morning run's own repeats cannot overlap: systemd does not start a service that is still running. The application has its own lock on the database as well, so a job you start by hand while a timer's job is running is refused with exit 1.
+
+**Missed runs.** The timers are persistent: if the host was off at the scheduled time, each job runs once at the next boot. They may all start together then; the lock puts them in turn.
 
 ### Reading the journal
 
@@ -250,7 +256,8 @@ Nothing else is running once the services are inactive. The export file stays wh
 
 | What you see | What it means | What to do |
 |---|---|---|
-| `flock: failed to get lock`, unit succeeded | Another job was running; this one was skipped | Nothing |
+| `flock: failed to get lock`, `collect` succeeded | Another job was running; this collection was skipped | Nothing |
+| `flock: failed to get lock`, `run` or `backup` failed | Another job held the lock for the whole wait | Find what is running (next row); then `sudo systemctl start` the unit |
 | `another job holds ai_briefing.sqlite3.lock`, exit 1 | A job started outside the timers is still running, or a container outlived a unit that timed out | `sudo docker ps --filter name=ai-briefing`; wait for it or stop it. The next timer carries on. |
 | `run` exits 2 | A stage failed; the summary names it | The 06:30 and 06:45 repeats retry. If it persists, read the journal. |
 | `MissingApiKey` or a required-variable error | The environment file is incomplete | Step 3 |
