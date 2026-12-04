@@ -24,6 +24,7 @@ from ai_briefing.llm.config import ModelsConfig
 from ai_briefing.runtime import cli
 from ai_briefing.runtime.daily import STAGES, DayResult, run_day, stage_names
 from ai_briefing.runtime.logs import JsonLog
+from ai_briefing.storage import repositories
 from ai_briefing.storage.jobs import JobOutcome
 
 from .conftest import (
@@ -214,6 +215,10 @@ def extra_field(directory: Path) -> str:
     return put(directory, event("e-extra", assessment_id=7)).name
 
 
+def note_with_a_nul(directory: Path) -> str:
+    return put(directory, event("e-nul", "note", note="\x00reader note")).name
+
+
 def unknown_briefing(directory: Path) -> str:
     return put(directory, event("e-nowhere", briefing_id="b-2026-11-18-1")).name
 
@@ -251,6 +256,7 @@ def a_directory(directory: Path) -> str:
         (not_text, feedback.NOT_JSON),
         (schema_invalid, feedback.INVALID),
         (extra_field, feedback.INVALID),
+        (note_with_a_nul, feedback.INVALID),
         (unknown_briefing, feedback.UNKNOWN_BRIEFING),
         (unknown_version, feedback.UNKNOWN_BRIEFING),
         (briefing_not_ours, feedback.UNKNOWN_BRIEFING),
@@ -335,6 +341,40 @@ def test_a_file_that_cannot_be_opened_is_rejected(
     assert rejected == [("e-locked.json", feedback.UNREADABLE)]
     assert [row["event_id"] for row in events(briefed)] == ["e-open"]
     assert outcome.counts["stored"] == 1
+
+
+def test_an_event_the_database_refuses_is_rejected_alone(
+    briefed: Engine, inbox: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Whatever the checks before storage miss, one event cannot undo the others.
+    from sqlalchemy.exc import IntegrityError
+
+    real = repositories.add
+
+    def refuse(connection: Any, record: Any) -> Any:
+        stored = real(connection, record)  # written, then refused: the savepoint undoes it
+        if record.event_id == "m-refused":
+            raise IntegrityError("INSERT", {}, Exception("CHECK constraint failed"))
+        return stored
+
+    monkeypatch.setattr(repositories, "add", refuse)
+    put(inbox, event("a-first"))
+    put(inbox, event("m-refused"))
+    put(inbox, event("z-last"))
+    outcome, rejected = read_in(briefed, inbox)
+    assert rejected == [("m-refused.json", feedback.NOT_STORABLE)]
+    assert outcome.counts["stored"] == 2
+    assert [row["event_id"] for row in events(briefed)] == ["a-first", "z-last"]
+
+
+def test_feedback_add_refuses_a_note_with_a_nul(
+    cli_day: list[str],  # noqa: F811 - the fixture
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    started(cli_day, capsys)
+    arguments = ["feedback", "add", "--briefing", BRIEFING, "--kind", "note", "--note", "a\x00b"]
+    assert cli.main([*arguments, *cli_day]) == 1
+    assert "not valid feedback" in capsys.readouterr().err
 
 
 def test_no_more_than_the_limit_of_files_is_read_in_one_run(

@@ -177,7 +177,7 @@ The schema is [`schemas/feedback_event.v1.schema.json`](../../schemas/feedback_e
 | `briefing_id` | yes | The `briefing_id` of the briefing the reader was shown |
 | `item_id` | for `useful`, `not_useful`, `overhyped` | The `item_id` of a story or watch item in that briefing |
 | `kind` | yes | `useful`, `not_useful`, `overhyped`, `missed` or `note` |
-| `note` | for `missed`, `note` | The reader's own words, as plain text, 1 to 2000 characters. Allowed with any kind |
+| `note` | for `missed`, `note` | The reader's own words, as plain text, 1 to 2000 characters, not only spaces and with no NUL character. Allowed with any kind |
 | `recorded_at` | yes | When the reader pressed the control, in UTC, ending in `Z` |
 
 `missed` says something that mattered was not in the briefing, and its note says what. `note` is a remark about the briefing, or about one item when `item_id` is given.

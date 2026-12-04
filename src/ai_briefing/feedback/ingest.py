@@ -35,6 +35,7 @@ from typing import Any
 from jsonschema import Draft202012Validator
 from sqlalchemy import Engine, select
 from sqlalchemy.engine import Connection
+from sqlalchemy.exc import SQLAlchemyError
 
 from ai_briefing.briefings.contract import contract_validator, load_schema
 from ai_briefing.domain.enums import BriefingVariant, FeedbackKind, FeedbackSource
@@ -62,6 +63,7 @@ INVALID = "invalid"
 NAME_MISMATCH = "name_mismatch"
 UNKNOWN_BRIEFING = "unknown_briefing"
 UNKNOWN_ITEM = "unknown_item"
+NOT_STORABLE = "not_storable"
 REASONS = (
     SYMLINK,
     NOT_A_FILE,
@@ -72,6 +74,7 @@ REASONS = (
     NAME_MISMATCH,
     UNKNOWN_BRIEFING,
     UNKNOWN_ITEM,
+    NOT_STORABLE,
 )
 
 
@@ -121,8 +124,11 @@ def validated(document: object) -> dict[str, Any] | Rejected:
             return Rejected(INVALID)
     except RecursionError:
         return Rejected(INVALID)
-    if "note" in document and not str(document["note"]).strip():
-        return Rejected(INVALID)  # a note of spaces says nothing
+    note = str(document.get("note", "note"))
+    if not note.strip() or "\x00" in note:
+        # A note of spaces says nothing. A NUL is not text, and SQLite measures a string
+        # only up to one.
+        return Rejected(INVALID)
     return document
 
 
@@ -281,4 +287,10 @@ def _one(connection: Connection, path: Path, now: datetime) -> FeedbackEvent | R
         # The name is how an ingested file is recognised without opening it, so it must
         # be the event's own.
         return Rejected(NAME_MISMATCH)
-    return accept(connection, document, source=FeedbackSource.FILE, now=now)
+    try:
+        # Its own savepoint: an event the database or the record refuses is rejected
+        # alone, and the events stored before it in this run are kept.
+        with connection.begin_nested():
+            return accept(connection, document, source=FeedbackSource.FILE, now=now)
+    except (SQLAlchemyError, ValueError):
+        return Rejected(NOT_STORABLE)
