@@ -217,6 +217,23 @@ The backup timer writes a snapshot to the snapshot directory each night and remo
 
 The consumer's side is described in [the Home Assistant consumer guide](../integration/home-assistant-consumer.md): mount the export directory read-only, apply the acceptance rule, render the briefing. That work is in the consumer's own repository, not this one.
 
+## The baseline digest, for the blind comparison
+
+The comparison in ADR-015 needs two briefings a day: the pipeline's, and a baseline digest made by one prompt over the same items. `run` makes the baseline as well when `AI_BRIEFING_BASELINE=1` is set in the container's environment. It is off by default.
+
+- The baseline is a stage after the export and before the purge, so it never delays the file the consumer reads.
+- It costs one more model call a day, inside the same budget. If the budget refuses it or the call fails, the run carries on and its exit status is unchanged; the next run that day tries again.
+- A day has one baseline. Running again does not make a second.
+- It is not printed or logged, so reading the journal does not spoil the comparison. `ai-briefing compare` stays a command you run by hand.
+
+To make it for one run by hand:
+
+```sh
+briefing run --rm -e AI_BRIEFING_BASELINE=1 ai-briefing run
+```
+
+The scheduled run does not make it yet: `deploy/compose.yaml` passes the container only the settings it names, and this one is not among them. Adding it is a change to the Compose file. Until then, `briefing run --rm ai-briefing baseline generate` after the morning run does the same thing.
+
 ## Upgrading to a new image
 
 1. Read what changed between the two commits, in particular anything under `migrations/` and `config/`.
