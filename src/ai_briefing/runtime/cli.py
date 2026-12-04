@@ -28,6 +28,8 @@ DESCRIPTION = (
 TIMEZONE_ENV = "AI_BRIEFING_TIMEZONE"
 # Set to 1 to have `run` also make the baseline digest (issue 2.9). Off by default.
 BASELINE_ENV = "AI_BRIEFING_BASELINE"
+# The directory feedback events are read from (RFC §8.4). `run` reads it when it is set.
+FEEDBACK_ENV = "AI_BRIEFING_FEEDBACK_DIR"
 TIMEZONE_HELP = "IANA time zone of the briefing's day (default: $AI_BRIEFING_TIMEZONE, else UTC)"
 DATABASE_HELP = (
     "path to the database file (default: $AI_BRIEFING_DATABASE, else data/ai_briefing.sqlite3)"
@@ -134,6 +136,32 @@ def build_parser() -> argparse.ArgumentParser:
         "purge", help="remove article text and model requests that are past their retention"
     )
     purge.add_argument("--database", help=DATABASE_HELP)
+
+    feedback = commands.add_parser("feedback", help="store what a reader said about a briefing")
+    feedback_commands = feedback.add_subparsers(
+        dest="feedback_command", metavar="action", required=True
+    )
+    ingest = feedback_commands.add_parser(
+        "ingest", help="read new feedback event files from the feedback directory"
+    )
+    ingest.add_argument(
+        "--from",
+        dest="directory",
+        metavar="DIR",
+        help=f"the feedback directory (default: {FEEDBACK_ENV})",
+    )
+    ingest.add_argument("--database", help=DATABASE_HELP)
+    add = feedback_commands.add_parser("add", help="record one piece of feedback yourself")
+    add.add_argument("--briefing", required=True, metavar="ID", help="the briefing's briefing_id")
+    add.add_argument("--item", metavar="ID", help="the item_id of a story or watch item")
+    add.add_argument(
+        "--kind",
+        required=True,
+        choices=("useful", "not_useful", "overhyped", "missed", "note"),
+        help="useful, not_useful and overhyped need --item; missed and note need --note",
+    )
+    add.add_argument("--note", metavar="TEXT", help="your own words, up to 2000 characters")
+    add.add_argument("--database", help=DATABASE_HELP)
 
     backup = commands.add_parser(
         "backup", help="write a consistent snapshot of the database, or check one"
@@ -615,6 +643,110 @@ def _retention_purge(database: str | None) -> int:
     return 0
 
 
+def _feedback_ingest(database: str | None, directory: str | None) -> int:
+    from pathlib import Path
+
+    from ai_briefing.feedback.ingest import ingest
+    from ai_briefing.storage import database as storage
+    from ai_briefing.storage.lock import LockHeld, job_lock
+
+    path = storage.database_path(database)
+    chosen = directory or os.environ.get(FEEDBACK_ENV, "").strip()
+    rejected: list[tuple[str, str]] = []
+    try:
+        if not chosen:
+            raise ValueError(f"no feedback directory: give --from or set {FEEDBACK_ENV}")
+        if not Path(chosen).is_dir():
+            raise ValueError(f"{chosen} is not a directory")
+        if not path.is_file():
+            raise storage.StorageError(f"{path} does not exist; run `ai-briefing db upgrade` first")
+        with job_lock(path):
+            engine = storage.create_database_engine(path)
+            try:
+                if storage.current_revision(engine) != storage.head_revision():
+                    raise storage.StorageError(
+                        f"{path} is not at the current schema; run `ai-briefing db upgrade`"
+                    )
+                outcome = ingest(
+                    engine,
+                    Path(chosen),
+                    day=current_time().date().isoformat(),
+                    application_version=__version__,
+                    configuration_hash=_configuration_hash(),
+                    on_rejected=lambda name, reason: rejected.append((name, reason)),
+                    clock=current_time,
+                )
+            finally:
+                engine.dispose()
+    except (LockHeld, storage.StorageError, ValueError, OSError) as error:
+        return _fail(error)
+    for name, reason in rejected:
+        # The name is whatever was put in the directory, so it is shown as data.
+        sys.stderr.write(f"ai-briefing: rejected {name!r}: {reason}\n")
+    sys.stdout.write(json.dumps(dict(outcome.counts), sort_keys=True) + "\n")
+    return 0
+
+
+def _feedback_add(
+    database: str | None, briefing: str, item: str | None, kind: str, note: str | None
+) -> int:
+    """Record feedback typed by the reader, through the checks a feedback file gets."""
+    import uuid
+
+    from ai_briefing.domain.enums import FeedbackSource
+    from ai_briefing.feedback.ingest import SCHEMA_VERSION, Rejected, accept, validated
+    from ai_briefing.storage import database as storage
+    from ai_briefing.storage.lock import LockHeld, job_lock
+
+    path = storage.database_path(database)
+    now = current_time()
+    document: dict[str, object] = {
+        "schema_version": SCHEMA_VERSION,
+        "event_id": f"cli-{uuid.uuid4().hex}",
+        "briefing_id": briefing,
+        "kind": kind,
+        "recorded_at": now.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    if item is not None:
+        document["item_id"] = item
+    if note is not None:
+        document["note"] = note
+    try:
+        checked = validated(document)
+        if isinstance(checked, Rejected):
+            raise ValueError(
+                "not valid feedback: useful, not_useful and overhyped need --item; missed "
+                "and note need --note; a note is at most 2000 characters"
+            )
+        if not path.is_file():
+            raise storage.StorageError(f"{path} does not exist; run `ai-briefing db upgrade` first")
+        with job_lock(path):
+            engine = storage.create_database_engine(path)
+            try:
+                if storage.current_revision(engine) != storage.head_revision():
+                    raise storage.StorageError(
+                        f"{path} is not at the current schema; run `ai-briefing db upgrade`"
+                    )
+                with engine.begin() as connection:
+                    outcome = accept(connection, checked, source=FeedbackSource.CLI, now=now)
+            finally:
+                engine.dispose()
+        if isinstance(outcome, Rejected) or outcome is None:
+            why = {
+                "unknown_briefing": f"no briefing {briefing!r} is stored",
+                "unknown_item": f"briefing {briefing!r} has no item {item!r}",
+            }
+            reason = outcome.reason if isinstance(outcome, Rejected) else "already stored"
+            raise ValueError(why.get(reason, reason))
+    except (LockHeld, storage.StorageError, ValueError, OSError) as error:
+        return _fail(error)
+    sys.stdout.write(
+        json.dumps({"event_id": outcome.event_id, "kind": kind, "stored": True}, sort_keys=True)
+        + "\n"
+    )
+    return 0
+
+
 def _backup(database: str | None, directory: str | None, keep_days: int) -> int:
     """Write a checked snapshot. The live database is only read."""
     from datetime import timedelta
@@ -720,6 +852,7 @@ def _run_day(
     try:
         day, timezone = _day(date_text, timezone_text)
         with_baseline = _baseline_wanted(os.environ)
+        feedback_directory = os.environ.get(FEEDBACK_ENV, "").strip()
         catalogue = load_catalogue()
         config = load_models_config()
         backend: Backend
@@ -750,6 +883,7 @@ def _run_day(
                     export_to=export_directory(None, path),
                     log=JsonLog(clock=current_time),
                     with_baseline=with_baseline,
+                    feedback_from=Path(feedback_directory) if feedback_directory else None,
                     clock=current_time,
                 )
             finally:
@@ -909,6 +1043,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _compare(args.database, args.date, args.timezone, args.again)
     if args.command == "retention" and args.retention_command == "purge":
         return _retention_purge(args.database)
+    if args.command == "feedback" and args.feedback_command == "ingest":
+        return _feedback_ingest(args.database, args.directory)
+    if args.command == "feedback" and args.feedback_command == "add":
+        return _feedback_add(args.database, args.briefing, args.item, args.kind, args.note)
     if args.command == "backup" and args.backup_command == "verify":
         return _backup_verify(args.file)
     if args.command == "backup":

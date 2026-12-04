@@ -21,6 +21,8 @@ from ai_briefing.domain.enums import (
     BriefingVariant,
     ComparisonChoice,
     EditorialClass,
+    FeedbackKind,
+    FeedbackSource,
     FetchStatus,
     IntegrityStatus,
     LLMCallStatus,
@@ -40,6 +42,7 @@ from ai_briefing.domain.records import (
     EditorialAssessment,
     EditorialDecision,
     EvidenceItem,
+    FeedbackEvent,
     LLMCall,
     ScreeningDecision,
     SourceDocument,
@@ -297,6 +300,19 @@ def _add_rest(connection: Connection, source_id: str, call: LLMCall, external_id
             choice=ComparisonChoice.SECOND,
             in_force='{"policy_version": "v0"}',
             recorded_at=NOW,
+        ),
+    )
+    add(
+        connection,
+        FeedbackEvent(
+            event_id=f"event-{briefing.version}",
+            briefing_id=briefing.id,
+            briefing_ref=f"b-{briefing.local_date.isoformat()}-{briefing.version}",
+            item_id="i1",
+            kind=FeedbackKind.USEFUL,
+            recorded_at=NOW,
+            source=FeedbackSource.FILE,
+            ingested_at=NOW,
         ),
     )
     return Chain(

@@ -1,0 +1,71 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/sdeery14/ai-briefing/schemas/feedback_event.v1.schema.json",
+  "title": "feedback_event.v1",
+  "description": "One thing a reader said about a briefing or one of its items (RFC v0.3 section 8.4, ADR-006). A consumer writes one file per action, named <event_id>.json, atomically, into the feedback directory; AI Briefing reads it and never changes it. AI Briefing treats every field as untrusted input. A validator must assert the date-time format, not only the pattern.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "event_id", "briefing_id", "kind", "recorded_at"],
+  "properties": {
+    "schema_version": {
+      "const": "feedback_event.v1"
+    },
+    "event_id": {
+      "description": "Unique for each action, for example a UUID. An event is stored once per event_id, however often its file is read.",
+      "$ref": "#/$defs/identifier"
+    },
+    "briefing_id": {
+      "description": "The briefing_id of the daily_briefing.v1 document the reader was shown.",
+      "$ref": "#/$defs/identifier"
+    },
+    "item_id": {
+      "description": "The item_id of a story or watch item in that briefing. Required for useful, not_useful and overhyped.",
+      "$ref": "#/$defs/identifier"
+    },
+    "kind": {
+      "description": "useful, not_useful and overhyped are about one item. missed says something that mattered was not in the briefing. note is a remark about the briefing, or about an item when item_id is given.",
+      "enum": ["useful", "not_useful", "overhyped", "missed", "note"]
+    },
+    "note": {
+      "description": "The reader's own words, as plain text. Required for missed and note.",
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2000
+    },
+    "recorded_at": {
+      "description": "When the reader acted, in UTC.",
+      "type": "string",
+      "format": "date-time",
+      "maxLength": 27,
+      "pattern": "^[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]{1,6})?Z$"
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {"kind": {"enum": ["missed", "note"]}},
+        "required": ["kind"]
+      },
+      "then": {
+        "required": ["note"]
+      }
+    },
+    {
+      "if": {
+        "properties": {"kind": {"enum": ["useful", "not_useful", "overhyped"]}},
+        "required": ["kind"]
+      },
+      "then": {
+        "required": ["item_id"]
+      }
+    }
+  ],
+  "$defs": {
+    "identifier": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+    }
+  }
+}
