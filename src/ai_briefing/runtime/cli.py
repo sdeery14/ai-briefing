@@ -12,7 +12,7 @@ import hashlib
 import json
 import os
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, date, datetime
 from typing import TYPE_CHECKING
 
@@ -26,6 +26,8 @@ DESCRIPTION = (
     "software engineering."
 )
 TIMEZONE_ENV = "AI_BRIEFING_TIMEZONE"
+# Set to 1 to have `run` also make the baseline digest (issue 2.9). Off by default.
+BASELINE_ENV = "AI_BRIEFING_BASELINE"
 TIMEZONE_HELP = "IANA time zone of the briefing's day (default: $AI_BRIEFING_TIMEZONE, else UTC)"
 DATABASE_HELP = (
     "path to the database file (default: $AI_BRIEFING_DATABASE, else data/ai_briefing.sqlite3)"
@@ -155,7 +157,7 @@ def build_parser() -> argparse.ArgumentParser:
     run = commands.add_parser(
         "run",
         help="run the day's jobs in order: collect, process, compose and export the "
-        "briefing, purge",
+        f"briefing, purge; with {BASELINE_ENV}=1, also the baseline digest",
     )
     run.add_argument("--date", help="the local date to run for (default: today)")
     run.add_argument("--timezone", help=TIMEZONE_HELP)
@@ -686,6 +688,17 @@ def _backup_verify(file: str) -> int:
     return 0
 
 
+def _baseline_wanted(environ: Mapping[str, str]) -> bool:
+    """Whether the setting asks for the baseline. Anything unclear is "no", said once:
+    a mistyped setting must not cost the morning its briefing."""
+    value = environ.get(BASELINE_ENV, "").strip().lower()
+    if value in ("1", "true", "yes", "on"):
+        return True
+    if value not in ("", "0", "false", "no", "off"):
+        sys.stderr.write(f"ai-briefing: {BASELINE_ENV} is not 1 or 0; no baseline is made\n")
+    return False
+
+
 def _run_day(
     database: str | None, date_text: str | None, timezone_text: str | None, replay: str | None
 ) -> int:
@@ -706,6 +719,7 @@ def _run_day(
     path = storage.database_path(database)
     try:
         day, timezone = _day(date_text, timezone_text)
+        with_baseline = _baseline_wanted(os.environ)
         catalogue = load_catalogue()
         config = load_models_config()
         backend: Backend
@@ -735,6 +749,7 @@ def _run_day(
                     configuration_hash=_configuration_hash(),
                     export_to=export_directory(None, path),
                     log=JsonLog(clock=current_time),
+                    with_baseline=with_baseline,
                     clock=current_time,
                 )
             finally:

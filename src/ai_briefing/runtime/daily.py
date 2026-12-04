@@ -10,6 +10,10 @@ A stage that runs after a failure has not seen the day's full input, so it must 
 as the day's run of that stage. It is recorded under a separate key. When the day is run
 again and the failed stage succeeds, the stages after it run properly, under the day's
 own key.
+
+The baseline digest (RFC §1.1) can be made by the same run, after the export and before
+the purge. It is off unless asked for, and it is never the day's concern: whatever comes
+of it, the briefing is already exported and the run's result is what it would have been.
 """
 
 from __future__ import annotations
@@ -22,7 +26,7 @@ from pathlib import Path
 from sqlalchemy import Engine
 from sqlalchemy.engine import Connection
 
-from ai_briefing.briefings import concept
+from ai_briefing.briefings import baseline, concept
 from ai_briefing.briefings.compose import Composed, compose, latest_briefing, preview_stories
 from ai_briefing.briefings.export import ARCHIVE, LATEST, export, file_bytes
 from ai_briefing.domain.enums import BriefingVariant
@@ -37,6 +41,8 @@ from ai_briefing.storage.jobs import run_job, utc_now
 from ai_briefing.storage.retention import purge
 
 STAGES = ("collect", "screen", "fetch-bodies", "assess", "briefing", "export", "purge")
+BASELINE = "baseline"
+STAGES_WITH_BASELINE = (*STAGES[:-1], BASELINE, STAGES[-1])
 AFTER_FAILURE = "after-failure"
 
 
@@ -213,9 +219,13 @@ def run_day(
     configuration_hash: str,
     export_to: Path,
     log: JsonLog,
+    with_baseline: bool = False,
     clock: Callable[[], datetime] = utc_now,
 ) -> DayResult:
-    """Run every stage for ``local_date``. Never raises for a stage's failure."""
+    """Run every stage for ``local_date``. Never raises for a stage's failure.
+
+    ``with_baseline`` adds the baseline digest as a stage after the export.
+    """
     day = local_date.isoformat()
     result = DayResult(day=day)
 
@@ -300,6 +310,35 @@ def run_day(
             clock=clock,
         )
 
+    def comparing() -> tuple[Mapping[str, int], bool]:
+        # The other arm of the blind comparison. It is the first thing shed (RFC §7.3):
+        # a refusal, a failed call or an error here is logged and counted, and is never a
+        # failed stage. The export is already written.
+        if result.failed:
+            # A day has one baseline. Made now it would be made from a day some stage
+            # did not finish, and kept; a run after the failure is mended makes it.
+            return {"stored": 0, "waiting_for_failed_stage": 1}, False
+        try:
+            generated = baseline.generate(
+                engine,
+                catalogue,
+                client,
+                local_date=local_date,
+                timezone=timezone,
+                application_version=application_version,
+                configuration_hash=configuration_hash,
+                clock=clock,
+            )
+        except Exception as error:
+            log.event("baseline.failed", day=day, error_class=type(error).__name__)
+            return {"stored": 0, "failed": 1}, True
+        if generated.briefing is None:
+            # Why is not logged: for a refusal it is the model's own words, which can
+            # quote what it was sent. The call's record says what kind of outcome it was.
+            log.event("baseline.not_stored", day=day)
+            return {"stored": 0, "without_answer": 1}, True
+        return {"stored": int(generated.created)}, generated.created
+
     def purging() -> tuple[Mapping[str, int], bool]:
         # Last, so the day's work is never short of text the purge was about to remove.
         outcome = purge(
@@ -312,11 +351,10 @@ def run_day(
         )
         return outcome.counts, outcome.ran
 
-    for name, run in zip(
-        STAGES,
-        (collecting, screening, fetching, assessing, composing, exporting, purging),
-        strict=True,
-    ):
+    runs = [collecting, screening, fetching, assessing, composing, exporting, purging]
+    if with_baseline:
+        runs.insert(-1, comparing)
+    for name, run in zip(STAGES_WITH_BASELINE if with_baseline else STAGES, runs, strict=True):
         stage(name, run)
     log.event(
         "day.done",
