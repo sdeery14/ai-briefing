@@ -2,7 +2,7 @@
 
 This guide is for whoever changes the Home Assistant integration that sends the morning email, so that the email also carries the AI Briefing. That work happens in the Home System repository. Nothing in this repository reads, changes or deploys that one.
 
-It covers reading and rendering the briefing, which is one of the two changes ADR-006 asks of the Home System. The other is the feedback page. This guide does not yet cover building it, because its contract (`feedback_event.v1`) is not published yet; the last section says what is known and when the page is required.
+It covers reading and rendering the briefing, which is one of the two changes ADR-006 asks of the Home System. The other is the feedback page. The last section gives its contract, `feedback_event.v1`, and the rules for writing a feedback file.
 
 The decisions behind this guide are [ADR-006](../adr/006-briefing-consumer.md) and [RFC v0.3](../rfc/AI-Briefing-RFC-v0.3.md) §8. Where this guide and those differ, they win.
 
@@ -151,8 +151,64 @@ To check what AI Briefing itself makes of the current export, run `ai-briefing d
 
 ## Feedback
 
-ADR-006 requires an authenticated feedback page, and M2 is not complete without it. Whether it must exist **before the first deployment** is a decision in progress: the accepted plan says yes, and ADR-015, proposed in pull request #58, would let it follow the first deployment. Until the owner merges that record, the accepted plan stands. Check `docs/adr/README.md` for ADR-015 before deciding the order of work.
+ADR-006 requires an authenticated feedback page, and M2 is not complete without it. It may follow the first deployment (ADR-015): an email sent before the page exists carries no feedback link, and nothing in this guide's rendering depends on it.
 
-Either way, an email sent before the page exists carries no feedback link, and nothing in this guide's rendering depends on it.
+The design is fixed by ADR-006 and RFC §8.4. The email links to a page served by Home Assistant behind its login. Home Assistant writes one `feedback_event.v1` JSON file for each thing the reader says, into the feedback directory. AI Briefing reads that directory and never writes to it.
 
-The design is fixed by ADR-006 and RFC §8.4. The email will link to a page served by Home Assistant behind its login. Opening the page records nothing; pressing a control issues an authenticated `POST`, and Home Assistant writes one `feedback_event.v1` JSON file into a feedback directory that AI Briefing reads. The schema and fixtures for that contract will be published here when the feature is built. The only thing to keep in mind now is that the page will need each item's `briefing_id` and `item_id`.
+### The page
+
+- **It is behind the Home Assistant login.** A link in an email is opened by mail scanners, link previews and security tools as well as by the reader. None of them is logged in, so none of them can record anything.
+- **Opening it records nothing.** A `GET` shows the page and its controls and has no other effect, however often it is repeated. Only a control pressed on the page records feedback, and it does so with an authenticated `POST`.
+- **The link carries identifiers and nothing else**: the `briefing_id`, and the `item_id` when the link is about one item. No kind, no note, no token that records anything by being fetched.
+- One press writes one file. Generate a new `event_id` for each press, for example a UUID.
+
+### The event
+
+The schema is [`schemas/feedback_event.v1.schema.json`](../../schemas/feedback_event.v1.schema.json). It is closed: an unknown field makes the event invalid.
+
+| Field | Required | Meaning |
+|---|---|---|
+| `schema_version` | yes | `feedback_event.v1` |
+| `event_id` | yes | Unique for each press. Letters, digits, `.`, `_` and `-`; at most 64 characters; starts with a letter or digit |
+| `briefing_id` | yes | The `briefing_id` of the briefing the reader was shown |
+| `item_id` | for `useful`, `not_useful`, `overhyped` | The `item_id` of a story or watch item in that briefing |
+| `kind` | yes | `useful`, `not_useful`, `overhyped`, `missed` or `note` |
+| `note` | for `missed`, `note` | The reader's own words, as plain text, 1 to 2000 characters. Allowed with any kind |
+| `recorded_at` | yes | When the reader pressed the control, in UTC, ending in `Z` |
+
+`missed` says something that mattered was not in the briefing, and its note says what. `note` is a remark about the briefing, or about one item when `item_id` is given.
+
+```json
+{
+  "schema_version": "feedback_event.v1",
+  "event_id": "0b6f3c1e-8a52-4d0e-9a54-1f5f6f1c2a10",
+  "briefing_id": "b-2026-11-19-1",
+  "item_id": "i1",
+  "kind": "useful",
+  "recorded_at": "2026-11-19T07:42:10Z"
+}
+```
+
+Example events, valid and invalid, are in [`tests/contracts/feedback_event_v1/`](../../tests/contracts/feedback_event_v1/), with [`manifest.json`](../../tests/contracts/feedback_event_v1/manifest.json) saying which rule each invalid one breaks. They are synthetic and may be copied into the consumer's own tests.
+
+### Writing the file
+
+- **Name it `<event_id>.json`**, directly in the feedback directory, not in a subdirectory. A file whose name is not its event's ID is rejected.
+- **Write it atomically.** Write the whole event to a temporary file in the same directory whose name begins with a dot, for example `.<event_id>.json.tmp`, then rename it to its final name. AI Briefing ignores names that begin with a dot or do not end in `.json`, so it never reads a half-written file.
+- A regular file only. A symbolic link is never followed.
+- At most 16,384 bytes, UTF-8. An event with the longest note fits.
+- Do not change a file after writing it. An event is stored once per `event_id`; a later change to its file is never read.
+
+### What AI Briefing does with it
+
+It reads the directory during the daily run, after collection, and whenever `ai-briefing feedback ingest` is run. For each file it checks, in order: that it is a regular file within the size limit; that it is JSON and satisfies the schema; that its name matches its `event_id`; that `briefing_id` names a briefing AI Briefing produced; and that `item_id`, when given, is an item of that briefing. An event that passes is stored once. One that fails is counted and logged with its file name and the reason, and left where it is. A bad file never stops the others or the day's run.
+
+Three things follow for the consumer:
+
+- **Feedback is not instant.** An event is stored at the next run after its file appears.
+- **AI Briefing never deletes or changes a file.** The consumer may delete a file once it is older than a few days; a stored event does not need its file. A rejected file is rejected again at every run until it is removed, and more than 2,000 event files in the directory are not all read in one run.
+- **There is no reply.** Nothing is written back to say an event was stored or rejected. Rejections appear in AI Briefing's own log.
+
+The note is the reader's own text and AI Briefing treats it as untrusted data: it is stored, never sent to a model, and never changes an assessment (RFC §8.4). Escape it wherever it is shown.
+
+The reader can also record feedback on the AI Briefing host with `ai-briefing feedback add`, which stores an event through the same checks.

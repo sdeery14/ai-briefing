@@ -170,6 +170,23 @@ class BriefingItemKind(StrEnum):
     CONCEPT_NOTE = "concept_note"
 
 
+class FeedbackKind(StrEnum):
+    """What a reader said (RFC §8.4). The first three are about one item."""
+
+    USEFUL = "useful"
+    NOT_USEFUL = "not_useful"
+    OVERHYPED = "overhyped"
+    MISSED = "missed"  # something that mattered was not in the briefing; says what
+    NOTE = "note"
+
+
+class FeedbackSource(StrEnum):
+    """How a feedback event arrived."""
+
+    FILE = "file"  # written by a consumer into the feedback directory
+    CLI = "cli"  # typed by the reader (RFC §8.5)
+
+
 class PresentationOrder(StrEnum):
     """Which briefing a blind comparison showed first (ADR-007). Hidden from the reader
     until the choice is stored."""
