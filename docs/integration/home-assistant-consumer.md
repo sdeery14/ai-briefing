@@ -79,6 +79,10 @@ Render from the structured fields, with the integration's own HTML escaping, in 
 4. `watchlist`, if not empty (at most ten): each `headline` linking to its `url`, under a heading that says these are not yet well supported.
 5. `concept_note`, if present: `title` and `body`, marked as background written by a model.
 
+**Unassessed headlines.** When the month's model budget is used up, the briefing is `degraded` and its `watchlist` may end with headlines that nothing has assessed. Each is a source's own title beginning `Unassessed: `, with the document's link, and its `item_id` begins `u`. `degraded_reasons` says so. Render them as any other watch item: the mark is already in the headline, and a consumer must not remove it or add a judgement of its own. On such a day `stories` may be empty while `watchlist` is not.
+
+The reasons a briefing gives begin `Budget:` or `Provider:`. They are for the reader; do not parse them.
+
 Rules that are not optional:
 
 - **Escape every string.** Headlines, summaries, titles, source names, reasons and the concept note all derive from untrusted web content or model output. They may contain markup or text addressed to a model. They are displayed as text and nothing else. The fixture `valid/ready_text_with_markup.json` exists to test this.
