@@ -100,7 +100,7 @@ These are examples. Check each tool's own documentation for your versions.
 
 **Set the destination to delete each copy by the expiry in its name** (14 days after it was taken, by default): a lifecycle rule on a bucket, or a dated clean-up on the other machine. This is required, not housekeeping; see "What a snapshot contains". Remove local `.age` files once they are copied: the backup command removes only its own `.sqlite3` snapshots.
 
-Schedule the snapshot and the copy nightly, at a time when no job runs. The deployment guide gives the timer unit.
+Schedule the snapshot and the copy nightly, at a time when no job runs. The [deployment guide](deployment.md) gives the timer unit and where to add the copy.
 
 ## Restore
 

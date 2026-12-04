@@ -1,0 +1,15 @@
+# Started by ai-briefing-backup.timer. One short-lived container, removed when it exits.
+# Installed and enabled by hand: docs/operations/deployment.md.
+
+[Unit]
+Description=AI Briefing: nightly snapshot of the database
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# One AI Briefing job at a time on this host. A snapshot waits up to 15 minutes
+# for a running job, and then fails: a night without a snapshot must be noticed, not skipped.
+ExecStart=/usr/bin/flock --verbose --timeout 900 --conflict-exit-code 75 /run/lock/ai-briefing.lock /usr/bin/docker compose --file /etc/ai-briefing/compose.yaml --env-file /etc/ai-briefing/ai-briefing.env run --rm -T backup
+TimeoutStartSec=30min

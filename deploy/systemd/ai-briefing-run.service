@@ -1,0 +1,16 @@
+# Started by ai-briefing-run.timer. One short-lived container, removed when it exits.
+# Installed and enabled by hand: docs/operations/deployment.md.
+
+[Unit]
+Description=AI Briefing: the morning run (collect, assess, compose, export, purge)
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# One AI Briefing job at a time on this host. The morning run waits up to 10 minutes for
+# a collection or snapshot that is running, so a run caught up after downtime is not lost
+# to one that started beside it. If the wait runs out it fails, and the failure shows.
+ExecStart=/usr/bin/flock --verbose --timeout 600 --conflict-exit-code 75 /run/lock/ai-briefing.lock /usr/bin/docker compose --file /etc/ai-briefing/compose.yaml --env-file /etc/ai-briefing/ai-briefing.env run --rm -T ai-briefing run
+TimeoutStartSec=45min

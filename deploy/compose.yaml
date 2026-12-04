@@ -1,0 +1,69 @@
+# AI Briefing's own Compose project (ADR-008 Runtime 1; RFC §9.3).
+#
+# It is not part of any other stack and shares nothing with one. Nothing here stays
+# running: each job is one short-lived container, started by a host systemd timer with
+# `docker compose run --rm` and removed when it exits.
+#
+# Every host path, the image tag and the API key come from the environment file named on
+# the command line (`--env-file`). This file holds none of them. The guide is
+# docs/operations/deployment.md.
+
+name: ai-briefing
+
+# What every job has in common. Changing any of these changes what a job may do.
+x-job: &job
+  # A pinned tag: the commit the image was built from. Never `latest`.
+  image: ghcr.io/sdeery14/ai-briefing:${AI_BRIEFING_IMAGE_TAG:?set AI_BRIEFING_IMAGE_TAG to the commit of the image to run}
+  # The image's own unprivileged user. The mounted directories belong to this id.
+  user: "10001:10001"
+  read_only: true
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  # Limits, so a job that goes wrong cannot starve the other services on the host.
+  mem_limit: 512m
+  memswap_limit: 512m
+  cpus: 1.0
+  pids_limit: 128
+  init: true
+  restart: "no"
+  # The only writable place besides the mounts. It is memory, and counts against the limit.
+  tmpfs:
+    - /tmp:size=64m,mode=1777
+
+services:
+  # The jobs: `collect`, `run`, `doctor`, `db upgrade` and the rest of the command.
+  ai-briefing:
+    <<: *job
+    environment:
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:?set ANTHROPIC_API_KEY in the environment file}
+      AI_BRIEFING_TIMEZONE: ${AI_BRIEFING_TIMEZONE:?set AI_BRIEFING_TIMEZONE to the host's time zone}
+      AI_BRIEFING_FEEDBACK_DIR: /feedback
+    volumes:
+      # The database. Read-write.
+      - type: bind
+        source: ${HOST_DATA_DIR:?set HOST_DATA_DIR}
+        target: /data
+      # The export. Read-write here; the consumer mounts the same directory read-only.
+      - type: bind
+        source: ${HOST_EXPORT_DIR:?set HOST_EXPORT_DIR}
+        target: /export
+      # Feedback, written by the consumer. Read-only here.
+      - type: bind
+        source: ${HOST_FEEDBACK_DIR:?set HOST_FEEDBACK_DIR}
+        target: /feedback
+        read_only: true
+
+  # The nightly snapshot. It needs no network, no API key and no export, so it has none.
+  backup:
+    <<: *job
+    network_mode: none
+    command: ["backup", "--to", "/backup"]
+    volumes:
+      - type: bind
+        source: ${HOST_DATA_DIR:?set HOST_DATA_DIR}
+        target: /data
+      - type: bind
+        source: ${HOST_BACKUP_DIR:?set HOST_BACKUP_DIR}
+        target: /backup

@@ -1,0 +1,16 @@
+# Times are the host's local time. Persistent: a run missed while the host was off
+# happens once at the next boot.
+
+[Unit]
+Description=AI Briefing: the morning run at 06:15, repeated at 06:30 and 06:45
+
+[Timer]
+# The repeats do nothing when the day is already complete, and finish it when it is not.
+OnCalendar=*-*-* 06:15:00
+OnCalendar=*-*-* 06:30:00
+OnCalendar=*-*-* 06:45:00
+Persistent=true
+AccuracySec=1min
+
+[Install]
+WantedBy=timers.target
