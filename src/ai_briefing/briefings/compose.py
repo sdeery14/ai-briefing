@@ -7,6 +7,12 @@ by a fixed tuple of scores. At most five are stories; ``watch`` items go in a sh
 Every URL in a briefing is the stored document's own. The assessment supplies words only,
 and those words are length-limited here because the API does not limit them.
 
+When the day could not be assessed in full, the briefing says so (RFC §7.3). It is built
+from whatever was assessed, with a reason for each thing that was skipped. When the
+monthly cap is reached it also lists headlines from primary sources that were never
+assessed, each marked as unassessed: a title and the document's own link, with no class,
+no confidence and no account of why it matters, because no one has judged it.
+
 A stored briefing is immutable. Composing again produces a new version only when the
 content would differ, so composing twice adds nothing.
 """
@@ -39,9 +45,10 @@ from ai_briefing.domain.enums import (
     SourceKind,
     SourceRole,
 )
-from ai_briefing.domain.records import Briefing, BriefingItem, Source
+from ai_briefing.domain.records import Briefing, BriefingItem, Source, SourceDocument
 from ai_briefing.editorial.policy import v0 as policy
 from ai_briefing.editorial.process import FRESHNESS, current_input_hash, redecide
+from ai_briefing.llm.budget import MONTHLY
 from ai_briefing.sources import hn
 from ai_briefing.storage import queries, repositories, schema
 
@@ -62,6 +69,13 @@ ANY_URL = re.compile(r"(?:https?://|www\.)\S+", re.IGNORECASE)
 URL_REMOVED = "[link removed]"
 STORY_CLASSES = (EditorialClass.MAJOR, EditorialClass.PRACTICAL)
 BUDGET_REASON = "Budget: some items could not be assessed today."
+MONTHLY_REASON = (
+    "Budget: the monthly cap is reached. Headlines marked Unassessed have not been assessed."
+)
+PROVIDER_REASON = (
+    "Provider: the model provider was unavailable, so some items could not be assessed today."
+)
+UNASSESSED_MARK = "Unassessed: "
 # The model tasks whose refusal means an item went unscreened or unassessed.
 ITEM_TASKS = (ModelTask.SCREENING, ModelTask.ASSESSMENT, ModelTask.ESCALATED_ASSESSMENT)
 
@@ -242,8 +256,14 @@ def build(
     degraded_reasons: list[str],
     returning: Mapping[int, str] | None = None,
     concept: ConceptNote | None = None,
+    unassessed: Sequence[SourceDocument] = (),
 ) -> tuple[dict[str, Any], list[tuple[BriefingItemKind, queries.Assessed, str, str]]]:
     """The briefing document, and the items in it with the reason each was included.
+
+    ``unassessed`` are documents nothing has judged, listed after the watch items when
+    the monthly cap is reached. Each is its stored title, marked, and its stored link.
+    Its ``item_id`` names the document. It is not among the returned items: those each
+    trace to a decision, and an unassessed headline has none.
 
     ``returning`` maps a story that was in an earlier day's briefing and may appear again
     to the reason it may; that reason is stored with the item.
@@ -310,6 +330,22 @@ def build(
         why = "; ".join(item.decision.ceiling_reasons) or "suggested as watch"
         reason = f"class watch: {why}" + _again(item, returning)
         items.append((BriefingItemKind.WATCH, item, headline, reason))
+    listed = [item.document.title for item in (*chosen, *watching)]
+    for document in unassessed:
+        if len(watchlist) >= MAX_WATCH:
+            break
+        if document.id is None or not WEB_URL.fullmatch(document.canonical_url):
+            continue
+        if any(policy.similar_titles(document.title, title) for title in listed):
+            continue
+        listed.append(document.title)
+        watchlist.append(
+            {
+                "item_id": f"u{document.id}",
+                "headline": clip(UNASSESSED_MARK + document.title, HEADLINE_CHARS),
+                "url": document.canonical_url,
+            }
+        )
     if not stories and not watchlist:
         status, reasons = BriefingStatus.EMPTY, degraded_reasons
     elif degraded_reasons:
@@ -361,10 +397,11 @@ def day_bounds(local_date: date, timezone: str) -> tuple[datetime, datetime]:
     return start, end
 
 
-def _budget_refusals(connection: Connection, start: datetime, end: datetime) -> int:
+def _budget_refusals(connection: Connection, start: datetime, end: datetime) -> set[str]:
+    """Why the budget refused item calls in the day: the kinds of refusal, if any."""
     calls = schema.llm_calls
     rows = connection.execute(
-        select(calls.c.id).where(
+        select(calls.c.error_class).where(
             calls.c.status == LLMCallStatus.BUDGET_REFUSED.value,
             # Only a refusal that left an item unscreened or unassessed degrades the day.
             # The concept note is optional: going without one is not a degraded briefing.
@@ -373,7 +410,33 @@ def _budget_refusals(connection: Connection, start: datetime, end: datetime) -> 
             calls.c.created_at < end,
         )
     ).all()
-    return len(rows)
+    return {str(row.error_class) for row in rows}
+
+
+def _degraded(
+    connection: Connection,
+    catalogue: Sequence[Source],
+    start: datetime,
+    end: datetime,
+    now: datetime,
+) -> tuple[list[str], list[SourceDocument]]:
+    """Why the day's briefing is less than it should be, and the unassessed headlines to
+    list when the reason is the monthly cap (RFC §7.3)."""
+    reasons: list[str] = []
+    unassessed: list[SourceDocument] = []
+    refusals = _budget_refusals(connection, start, end)
+    if refusals - {MONTHLY}:
+        reasons.append(BUDGET_REASON)
+    if MONTHLY in refusals:
+        reasons.append(MONTHLY_REASON)
+        primary = [s.id for s in catalogue if s.enabled and s.role is SourceRole.PRIMARY]
+        # More than can be listed: some will be left out as repeats of a listed title.
+        unassessed = queries.unassessed_documents(
+            connection, primary, 3 * MAX_WATCH, min(now, end) - FRESHNESS, end
+        )
+    if queries.provider_failures(connection, ITEM_TASKS, start, end):
+        reasons.append(PROVIDER_REASON)
+    return reasons, unassessed
 
 
 def latest_briefing(
@@ -466,7 +529,7 @@ def compose(
     assessed, returning = _selectable(
         connection, catalogue, local_date=local_date, timezone=timezone, now=now
     )
-    reasons = [BUDGET_REASON] if _budget_refusals(connection, start, end) else []
+    reasons, unassessed = _degraded(connection, catalogue, start, end, now)
     previous = latest_briefing(connection, local_date, BriefingVariant.PIPELINE)
     version = previous.version + 1 if previous else 1
     content, items = build(
@@ -478,6 +541,7 @@ def compose(
         degraded_reasons=reasons,
         returning=returning,
         concept=concept,
+        unassessed=unassessed,
     )
     digest = stable_hash(content)
     if previous is not None and previous.content_hash == digest:

@@ -7,6 +7,11 @@ when the day began, shared equally over the days that remain, today included.
 
 Both figures are worked out from the recorded calls alone (RFC §5). Months and days are
 calendar periods in UTC.
+
+When the budget is tight, calls are shed in the configured order (RFC §7.3): once the
+budget has refused a call today, no call of a kind that is shed before it is made for the
+rest of the day. So an optional call can never be paid for on a day an item went
+unassessed for want of budget.
 """
 
 from __future__ import annotations
@@ -18,11 +23,13 @@ from decimal import Decimal
 
 from sqlalchemy import Engine, select
 
+from ai_briefing.domain.enums import LLMCallStatus
 from ai_briefing.llm.config import Budget
 from ai_briefing.storage import schema
 
 MONTHLY = "BudgetExceeded"
 DAILY = "DailyAllowanceExceeded"
+SHED = "ShedForHigherPriority"
 
 
 @dataclass(frozen=True)
@@ -86,6 +93,35 @@ def current_spend(engine: Engine, budget: Budget, now: datetime) -> Spend:
         monthly_limit=budget.monthly_limit,
         daily_allowance=daily_allowance(budget, month - today, moment),
     )
+
+
+def shed_for(engine: Engine, budget: Budget, task: str, now: datetime) -> str | None:
+    """The kind of call whose budget refusal today means ``task`` is shed, or ``None``.
+
+    ``budget.shed_order`` lists kinds of call from first shed to last. A kind listed after
+    ``task`` is kept longer than it. If the budget has refused one of those today, ``task``
+    is not attempted: what it would cost is not spent ahead of the call that was refused.
+    """
+    order = budget.shed_order
+    if task not in order:
+        return None
+    kept_longer = order[order.index(task) + 1 :]
+    if not kept_longer:
+        return None
+    moment = now.astimezone(UTC)
+    calls = schema.llm_calls
+    with engine.connect() as connection:
+        refused: str | None = connection.execute(
+            select(calls.c.purpose)
+            .where(
+                calls.c.status == LLMCallStatus.BUDGET_REFUSED.value,
+                calls.c.purpose.in_(kept_longer),
+                calls.c.created_at >= moment.replace(hour=0, minute=0, second=0, microsecond=0),
+            )
+            .order_by(calls.c.id)
+            .limit(1)
+        ).scalar_one_or_none()
+    return refused
 
 
 @dataclass(frozen=True)

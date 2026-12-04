@@ -70,6 +70,10 @@ MAX_SCREENED_PER_RUN = 600
 # The model rates relevance from 0 to 4. Code decides what passes: this rating or higher.
 PASS_RELEVANCE = 2
 MAX_ASSESSED_PER_RUN = 60
+# After this many calls in a row that the provider failed, a stage stops asking: the
+# provider is down, and each further call would only use up the morning. The stage's work
+# is left unfinished, and the next run of the day takes it up (RFC §7.3).
+PROVIDER_GIVE_UP = 3
 # Article text beyond this is not sent. It keeps a prompt well under the size at which
 # the inexpensive model's higher price applies, whatever the article's length.
 MAX_TEXT_CHARS = 40_000
@@ -244,8 +248,12 @@ def screen(
     ]
     decided: list[ScreeningDecision] = []
     counts = {"screened": 0, "passed": 0, "rejected": 0, "calls_without_result": 0, "unanswered": 0}
+    key = f"screen:{settings.day}"
+    with engine.connect() as connection:
+        unfinished = queries.stopped_by_provider(connection, key)
 
     def prepare(job_run_id: int) -> None:
+        provider_failures = 0
         with engine.connect() as connection:
             documents = queries.unscreened_documents(
                 connection, submittable, MAX_SCREENED_PER_RUN, clock() - FRESHNESS
@@ -277,7 +285,11 @@ def screen(
                 counts["calls_without_result"] += 1
                 if result.status is LLMCallStatus.BUDGET_REFUSED:
                     break  # no later batch would fare better today
+                provider_failures = provider_failures + 1 if result.provider_failed else 0
+                if provider_failures >= PROVIDER_GIVE_UP:
+                    break  # the provider is down; the next run of the day carries on
                 continue
+            provider_failures = 0
             asked = {int(str(view["id"])) for view in batch}
             answered: set[int] = set()
             for item in result.output.results:
@@ -314,11 +326,14 @@ def screen(
     return run_job(
         engine,
         job="screen",
-        idempotency_key=f"screen:{settings.day}",
+        idempotency_key=key,
         application_version=settings.application_version,
         configuration_hash=settings.configuration_hash,
         prepare=prepare,
         work=work,
+        # Once a day, unless the provider failed it last time: then it takes up what was
+        # left. Whatever was screened then is not screened again.
+        run_again=unfinished,
         clock=clock,
     )
 
@@ -371,14 +386,20 @@ def fetch_bodies(
             )
         return counts
 
+    key = f"fetch-bodies:{settings.day}"
+    with engine.connect() as connection:
+        overtaken = queries.overtaken(connection, key, [f"screen:{settings.day}"])
     return run_job(
         engine,
         job="fetch-bodies",
-        idempotency_key=f"fetch-bodies:{settings.day}",
+        idempotency_key=key,
         application_version=settings.application_version,
         configuration_hash=settings.configuration_hash,
         prepare=prepare,
         work=work,
+        # Once a day, unless screening has run again since: then what it passed is new.
+        # A page already stored is not fetched again.
+        run_again=overtaken,
         clock=clock,
     )
 
@@ -419,8 +440,16 @@ def assess(
         "evidence_failed": 0,
         "citations_over_limit": 0,
     }
+    key = f"assess:{settings.day}"
+    with engine.connect() as connection:
+        # Unfinished if the provider failed it last time, or if a stage before it has run
+        # again since and so has stories this one has not seen.
+        unfinished = queries.stopped_by_provider(connection, key) or queries.overtaken(
+            connection, key, [f"screen:{settings.day}", f"fetch-bodies:{settings.day}"]
+        )
 
     def prepare(job_run_id: int) -> None:
+        provider_failures = 0
         fresh_from = clock() - FRESHNESS
         with engine.connect() as connection:
             pending: list[tuple[int, queries.StoryInput, list[Member], str, str]] = []
@@ -475,7 +504,11 @@ def assess(
                 counts["calls_without_result"] += 1
                 if result.status is LLMCallStatus.BUDGET_REFUSED:
                     break
+                provider_failures = provider_failures + 1 if result.provider_failed else 0
+                if provider_failures >= PROVIDER_GIVE_UP:
+                    break  # the provider is down; the next run of the day carries on
                 continue
+            provider_failures = 0
             # What the model was given, as it was given: the text is the sent text.
             given = {
                 member.observation.id: integrity.Shown(member.observation, member.text)
@@ -600,11 +633,13 @@ def assess(
     return run_job(
         engine,
         job="assess",
-        idempotency_key=f"assess:{settings.day}",
+        idempotency_key=key,
         application_version=settings.application_version,
         configuration_hash=settings.configuration_hash,
         prepare=prepare,
         work=work,
+        # As for screening: a story already assessed on these inputs is not asked again.
+        run_again=unfinished,
         clock=clock,
     )
 

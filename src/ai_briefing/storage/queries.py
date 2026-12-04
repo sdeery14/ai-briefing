@@ -37,6 +37,118 @@ from ai_briefing.domain.records import (
 )
 from ai_briefing.storage import repositories, schema
 
+# A failed call whose answer came back but could not be used. Any other failed call is the
+# provider's: it could not be reached, or it answered with an error.
+INVALID_OUTPUT = "InvalidOutput"
+OUTPUT_TRUNCATED = "OutputTruncated"
+OUTPUT_ERRORS = (INVALID_OUTPUT, OUTPUT_TRUNCATED)
+
+
+def _provider_failure_in_latest_attempt() -> ColumnElement[bool]:
+    """A call the provider failed, made in its job's latest attempt.
+
+    A job that runs again uses the same record and a new start time. Calls from before
+    that time belong to an attempt that has been superseded: what they left undone, the
+    later attempt took up.
+    """
+    calls, runs = schema.llm_calls, schema.job_runs
+    return and_(
+        calls.c.job_run_id == runs.c.id,
+        calls.c.created_at >= runs.c.started_at,
+        calls.c.status == LLMCallStatus.FAILED.value,
+        or_(calls.c.error_class.is_(None), calls.c.error_class.not_in(OUTPUT_ERRORS)),
+    )
+
+
+def stopped_by_provider(connection: Connection, idempotency_key: str) -> bool:
+    """Whether the job with this key last ran with a call the provider failed. Its work
+    for the day is then not finished, and it runs again when next asked."""
+    runs = schema.job_runs
+    return (
+        connection.execute(
+            select(schema.llm_calls.c.id)
+            .where(runs.c.idempotency_key == idempotency_key, _provider_failure_in_latest_attempt())
+            .limit(1)
+        ).first()
+        is not None
+    )
+
+
+def overtaken(connection: Connection, idempotency_key: str, earlier_keys: Sequence[str]) -> bool:
+    """Whether a stage that feeds this job has started again since this job last started.
+
+    When an earlier stage of the day runs again, what it adds has not been seen by the
+    stages after it, so each of those runs again too. On an ordinary day every stage
+    starts after the ones before it and nothing is overtaken.
+    """
+    runs = schema.job_runs
+    started = connection.execute(
+        select(runs.c.started_at).where(runs.c.idempotency_key == idempotency_key)
+    ).scalar_one_or_none()
+    if started is None:
+        return False
+    return (
+        connection.execute(
+            select(runs.c.id)
+            .where(runs.c.idempotency_key.in_(list(earlier_keys)), runs.c.started_at > started)
+            .limit(1)
+        ).first()
+        is not None
+    )
+
+
+def provider_failures(
+    connection: Connection, tasks: Sequence[ModelTask], start: datetime, end: datetime
+) -> int:
+    """How many calls for these tasks the provider failed between two times, counting only
+    each job's latest attempt. Zero once a later attempt has gone through."""
+    calls = schema.llm_calls
+    return int(
+        connection.execute(
+            select(func.count())
+            .select_from(calls, schema.job_runs)
+            .where(
+                _provider_failure_in_latest_attempt(),
+                calls.c.purpose.in_([task.value for task in tasks]),
+                calls.c.created_at >= start,
+                calls.c.created_at < end,
+            )
+        ).scalar_one()
+    )
+
+
+def unassessed_documents(
+    connection: Connection, source_ids: list[str], limit: int, since: datetime, before: datetime
+) -> list[SourceDocument]:
+    """Fresh documents from these sources that no assessment covers, newest first.
+
+    Left out: a document screening rejected, and a document in a story that has been
+    assessed, whatever came of the assessment.
+    """
+    documents = schema.source_documents
+    dated = func.coalesce(documents.c.published_at, documents.c.first_seen_at)
+    rejected = exists().where(
+        schema.screening_decisions.c.document_id == documents.c.id,
+        schema.screening_decisions.c.outcome == ScreeningOutcome.REJECTED.value,
+    )
+    assessed = exists().where(
+        schema.story_documents.c.document_id == documents.c.id,
+        schema.editorial_assessments.c.story_id == schema.story_documents.c.story_id,
+    )
+    return _documents(
+        connection,
+        select(documents)
+        .where(
+            documents.c.source_id.in_(source_ids),
+            fresh_since(since),
+            dated < before,
+            ~rejected,
+            ~assessed,
+        )
+        .order_by(dated.desc(), documents.c.id.desc())
+        .limit(limit),
+    )
+
 
 def _documents(connection: Connection, query: object) -> list[SourceDocument]:
     rows = connection.execute(query).mappings().all()  # type: ignore[call-overload]

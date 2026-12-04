@@ -3,7 +3,8 @@
 Every call goes through :meth:`ModelClient.call`, which in order:
 
 1. works out the most the call could cost, and refuses it if that would pass the monthly
-   cap or the day's allowance;
+   cap or the day's allowance, or if the budget has already refused a call today that
+   is kept longer than this one when the budget is tight (RFC §7.3);
 2. sends the request, with no tools and no sampling parameters;
 3. validates the answer against the caller's schema before returning it. An answer that
    is not that shape is asked for once more, as a new request with its own budget check;
@@ -38,11 +39,12 @@ from ai_briefing.llm.backends import (
     ModelRequest,
     ModelResponse,
 )
-from ai_briefing.llm.budget import MONTHLY, current_spend
+from ai_briefing.llm.budget import MONTHLY, SHED, current_spend, shed_for
 from ai_briefing.llm.config import ModelsConfig
 from ai_briefing.llm.pricing import Usage, cost, prompt_token_ceiling, worst_case_cost
 from ai_briefing.runtime import tracing
 from ai_briefing.storage import repositories
+from ai_briefing.storage.queries import INVALID_OUTPUT, OUTPUT_ERRORS, OUTPUT_TRUNCATED
 
 T = TypeVar("T", bound=BaseModel)
 
@@ -63,6 +65,12 @@ class ModelResult[T: BaseModel]:
     call: LLMCall
     output: T | None = None
     reason: str | None = None  # why there is no output, in a few words
+
+    @property
+    def provider_failed(self) -> bool:
+        """The provider could not be reached or answered with an error: nothing came back
+        to judge. A later attempt may fare better."""
+        return self.status is LLMCallStatus.FAILED and self.call.error_class not in OUTPUT_ERRORS
 
 
 class ModelClient:
@@ -171,6 +179,17 @@ class ModelClient:
                     ),
                 )
 
+            shed = shed_for(self._engine, budget, task.value, self._clock())
+            if shed is not None:
+                # It would fit, but the budget has refused a call today that is kept
+                # longer than this one. Recorded as refused, like any other.
+                call = record(LLMCallStatus.BUDGET_REFUSED, error_class=SHED)
+                return ModelResult(
+                    LLMCallStatus.BUDGET_REFUSED,
+                    call,
+                    reason=f"shed: the budget refused a {shed} call today, and those come first",
+                )
+
             # 2. The call.
             started = self._timer()
             try:
@@ -212,7 +231,7 @@ class ModelClient:
                 )
             if response.stop_reason == MAX_TOKENS:
                 # Asking again with the same limit would be cut off again.
-                return outcome(LLMCallStatus.FAILED, error_class="OutputTruncated")
+                return outcome(LLMCallStatus.FAILED, error_class=OUTPUT_TRUNCATED)
             output = _validated(response, output_type)
             if output is not None:
                 call = record(
@@ -224,7 +243,7 @@ class ModelClient:
                 return ModelResult(LLMCallStatus.SUCCEEDED, call, output=output)
             # Not the asked shape. This request is recorded as failed; the loop asks once
             # more, and a second failure is the result.
-            result = outcome(LLMCallStatus.FAILED, error_class="InvalidOutput")
+            result = outcome(LLMCallStatus.FAILED, error_class=INVALID_OUTPUT)
         if result is None:  # pragma: no cover - the loop always runs at least once
             raise RuntimeError("no model request was made")
         return result
