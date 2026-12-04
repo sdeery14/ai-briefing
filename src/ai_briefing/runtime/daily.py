@@ -333,7 +333,9 @@ def run_day(
             log.event("baseline.failed", day=day, error_class=type(error).__name__)
             return {"stored": 0, "failed": 1}, True
         if generated.briefing is None:
-            log.event("baseline.not_stored", day=day, reason=generated.reason)
+            # Why is not logged: for a refusal it is the model's own words, which can
+            # quote what it was sent. The call's record says what kind of outcome it was.
+            log.event("baseline.not_stored", day=day)
             return {"stored": 0, "without_answer": 1}, True
         return {"stored": int(generated.created)}, generated.created
 

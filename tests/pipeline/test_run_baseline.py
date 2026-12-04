@@ -20,6 +20,7 @@ from ai_briefing.briefings import baseline
 from ai_briefing.llm.backends import BackendError, ModelRequest, ModelResponse
 from ai_briefing.llm.client import ModelClient
 from ai_briefing.llm.config import ModelsConfig
+from ai_briefing.llm.pricing import Usage
 from ai_briefing.runtime import cli
 from ai_briefing.runtime.daily import STAGES, STAGES_WITH_BASELINE, DayResult, run_day
 from ai_briefing.runtime.logs import JsonLog
@@ -202,6 +203,30 @@ def test_a_failing_baseline_call_leaves_the_briefing_the_export_and_the_result_i
     assert later.stages["baseline"] == {"stored": 1}
     assert baseline_calls(engine) == ["failed", "succeeded"]
     assert len(briefings(engine, "baseline")) == 1
+
+
+def test_a_refusal_by_the_model_is_recorded_and_its_explanation_is_never_logged(
+    engine: Engine, config: ModelsConfig
+) -> None:
+    explanation = "I cannot summarise this: SECRET SOURCE TEXT quoted back by the model"
+
+    def declining(request: ModelRequest) -> ModelResponse:
+        if '"documents"' in request.user:
+            return ModelResponse(
+                text="", stop_reason="refusal", usage=Usage(), refusal_explanation=explanation
+            )
+        return scripted(request)
+
+    result, lines = day(engine, config, ScriptedBackend(declining))
+    assert result.ok is True
+    assert result.stages["baseline"] == {"stored": 0, "without_answer": 1}
+    assert baseline_calls(engine) == ["refused"]
+    (line,) = [line for line in lines if line["event"] == "baseline.not_stored"]
+    # The day and nothing else: the reason is the model's own words and stays out.
+    assert set(line) == {"ts", "event", "day"}
+    logged = json.dumps(lines)
+    assert "SECRET SOURCE TEXT" not in logged
+    assert "cannot summarise" not in logged
 
 
 def test_a_baseline_refused_by_the_budget_is_recorded_and_the_day_is_unchanged(
