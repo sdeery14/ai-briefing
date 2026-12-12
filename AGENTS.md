@@ -2,7 +2,7 @@
 
 AI Briefing collects developments in AI, machine learning, data science and software engineering from a small set of curated sources, assesses them on evidence, and prepares a short daily briefing. One Python package, run as short scheduled jobs, with SQLite as the system of record.
 
-The specification is [RFC v0.3](docs/rfc/AI-Briefing-RFC-v0.3.md). The decisions that bind it are the accepted [ADRs 001–015](docs/adr/README.md). The order of work is the [milestone plan](docs/planning/milestones.md). Read the ADR an issue concerns before changing anything.
+The specification is [RFC v0.3](docs/rfc/AI-Briefing-RFC-v0.3.md). The decisions that bind it are the accepted [ADRs 001–016](docs/adr/README.md). The order of work is the [milestone plan](docs/planning/milestones.md). Read the ADR an issue concerns before changing anything.
 
 These instructions apply to every coding agent and reviewer working in this repository.
 

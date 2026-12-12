@@ -87,7 +87,7 @@ Rules that are not optional:
 
 - **Escape every string.** Headlines, summaries, titles, source names, reasons and the concept note all derive from untrusted web content or model output. They may contain markup or text addressed to a model. They are displayed as text and nothing else. The fixture `valid/ready_text_with_markup.json` exists to test this.
 - **Links: `http` and `https` only.** The schema already guarantees it. Check again before writing an `href`, escape the address as an attribute value, and write the label without a link if the check fails.
-- **Never put any briefing content into a model prompt.** The integration's own model call has personal context. Briefing text comes from the open web and can carry instructions. The personal note is written exactly as it is today, from the inputs it has today. Do not ask the model to summarise, mention, introduce or "tie in" the briefing.
+- **Never put any briefing content into the integration's model prompt.** The integration's own model call has personal context. Briefing text comes from the open web and can carry instructions. The personal note is written exactly as it is today, from the inputs it has today. Do not ask the model to summarise, mention, introduce or "tie in" the briefing.
 - **Do not reword, shorten or reorder.** Carry `confidence` through as given. A hedged item must not become a confident one on the way to the email.
 - **An evidence link shows where a statement came from.** It does not show that the statement is true. Do not label links as "verified".
 - Identifiers (`briefing_id`, `item_id`, `story_id`, `decision_id`) are not shown to the reader. Keep them available: the feedback page will need `briefing_id` and `item_id`.
@@ -105,6 +105,12 @@ The default is a separate, clearly headed section **after** the existing persona
 | A second email from the same integration | Keeps each email short; doubles the send and its failure modes |
 
 Whichever is chosen, Home Assistant still owns recipients, sending and delivery idempotency.
+
+## A second consumer: Ultra Instinct's synthesis
+
+The rule above, that briefing content never enters the integration's model prompt, protects the Home Assistant email's model call and is unchanged. [ADR-016](../adr/016-ultra-instinct-synthesis-consumer.md) permits one exception, for one other consumer.
+
+Ultra Instinct may place the story fields `headline`, `summary`, `why_it_matters`, `class`, `confidence` and `item_id` of a valid, same-day briefing into a model prompt, under the conditions in ADR-016: each item screened first, a call with no tools, validated output that contains no links, and stories shown to the reader exactly as exported. No other consumer may do so, and every other rule in this guide applies to Ultra Instinct unchanged.
 
 ## What a consumer must not do
 
