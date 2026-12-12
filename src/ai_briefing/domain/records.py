@@ -43,6 +43,8 @@ from ai_briefing.domain.enums import (
     BriefingVariant,
     ComparisonChoice,
     EditorialClass,
+    FeedbackKind,
+    FeedbackSource,
     FetchStatus,
     IntegrityStatus,
     JobStatus,
@@ -575,4 +577,43 @@ class JobRun(Record):
             raise ValueError("a job has an end time exactly when it is no longer running")
         if self.ended_at is not None and self.ended_at < self.started_at:
             raise ValueError("a job cannot end before it starts")
+        return self
+
+
+ITEM_FEEDBACK = (FeedbackKind.USEFUL, FeedbackKind.NOT_USEFUL, FeedbackKind.OVERHYPED)
+NOTED_FEEDBACK = (FeedbackKind.MISSED, FeedbackKind.NOTE)
+MAX_FEEDBACK_NOTE_CHARS = 2000
+FeedbackId = Annotated[
+    str, StringConstraints(pattern=r"^[A-Za-z0-9][A-Za-z0-9._-]*$", min_length=1, max_length=64)
+]
+
+
+class FeedbackEvent(Record):
+    """One thing a reader said about a briefing or one of its items (RFC §5, §8.4).
+
+    Stored once per ``event_id``. ``briefing_ref`` and ``item_id`` are the identifiers the
+    reader was shown; ``briefing_id`` is the stored briefing they name. The note is the
+    reader's own words: data, never instructions. Feedback never alters an assessment.
+    """
+
+    id: RecordId | None = None
+    event_id: FeedbackId
+    briefing_id: RecordId
+    briefing_ref: FeedbackId
+    item_id: FeedbackId | None = None
+    kind: FeedbackKind
+    note: (
+        Annotated[str, StringConstraints(min_length=1, max_length=MAX_FEEDBACK_NOTE_CHARS)] | None
+    ) = None
+    recorded_at: UtcDatetime
+    source: FeedbackSource
+    profile: NonEmptyStr = "default"
+    ingested_at: UtcDatetime
+
+    @model_validator(mode="after")
+    def _has_what_its_kind_needs(self) -> Self:
+        if self.kind in NOTED_FEEDBACK and self.note is None:
+            raise ValueError(f"{self.kind.value} feedback needs a note")
+        if self.kind in ITEM_FEEDBACK and self.item_id is None:
+            raise ValueError(f"{self.kind.value} feedback is about an item and needs its id")
         return self

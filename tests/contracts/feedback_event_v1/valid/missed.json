@@ -1,0 +1,8 @@
+{
+  "schema_version": "feedback_event.v1",
+  "event_id": "e-missed",
+  "briefing_id": "b-2026-11-19-1",
+  "kind": "missed",
+  "recorded_at": "2026-11-19T07:42:10Z",
+  "note": "Nothing on the new release of the evaluation library everyone uses."
+}

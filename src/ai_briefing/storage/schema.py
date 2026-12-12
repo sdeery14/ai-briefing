@@ -39,6 +39,8 @@ from ai_briefing.domain.enums import (
     BriefingVariant,
     ComparisonChoice,
     EditorialClass,
+    FeedbackKind,
+    FeedbackSource,
     FetchStatus,
     IntegrityStatus,
     JobStatus,
@@ -347,6 +349,32 @@ comparison_judgments = Table(
     CheckConstraint("sequence >= 1", name="sequence_positive"),
 )
 
+feedback_events = Table(
+    "feedback_events",
+    metadata,
+    _pk(),
+    Column("event_id", String(64), nullable=False),
+    Column("briefing_id", ForeignKey("briefings.id"), nullable=False),
+    Column("briefing_ref", String(64), nullable=False),  # the briefing_id the reader saw
+    Column("item_id", String(64)),
+    Column("kind", String(20), nullable=False),
+    Column("note", Text),  # the reader's own words: data, never sent to a model
+    Column("recorded_at", UtcDateTime, nullable=False),
+    Column("source", String(20), nullable=False),
+    Column("profile", String(50), nullable=False),
+    Column("ingested_at", UtcDateTime, nullable=False),
+    # One row per event, however often its file is read.
+    UniqueConstraint("event_id", name="uq_feedback_events_event_id"),
+    _one_of("kind", FeedbackKind, "kind"),
+    _one_of("source", FeedbackSource, "source"),
+    CheckConstraint("kind NOT IN ('missed', 'note') OR note IS NOT NULL", name="note_when_needed"),
+    CheckConstraint(
+        "kind NOT IN ('useful', 'not_useful', 'overhyped') OR item_id IS NOT NULL",
+        name="item_when_needed",
+    ),
+    CheckConstraint("note IS NULL OR length(note) BETWEEN 1 AND 2000", name="note_length"),
+)
+
 llm_calls = Table(
     "llm_calls",
     metadata,
@@ -410,6 +438,7 @@ APPEND_ONLY = (
     "briefings",
     "briefing_items",
     "comparison_judgments",
+    "feedback_events",
 )
 # Never deleted. The only update allowed nulls the first column and sets the second,
 # changing nothing else: the retention purge.

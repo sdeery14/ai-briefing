@@ -11,6 +11,11 @@ as the day's run of that stage. It is recorded under a separate key. When the da
 again and the failed stage succeeds, the stages after it run properly, under the day's
 own key.
 
+Feedback events (RFC §8.4) are read by the same run when it is given a feedback
+directory, after collection and before processing. Like the baseline below, this is never
+the day's concern: a file that is rejected, or a directory that cannot be read, is logged
+and counted, and the run goes on as it would have.
+
 The baseline digest (RFC §1.1) can be made by the same run, after the export and before
 the purge. It is off unless asked for, and it is never the day's concern: whatever comes
 of it, the briefing is already exported and the run's result is what it would have been.
@@ -18,6 +23,7 @@ of it, the briefing is already exported and the run's result is what it would ha
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime
@@ -32,6 +38,7 @@ from ai_briefing.briefings.export import ARCHIVE, LATEST, export, file_bytes
 from ai_briefing.domain.enums import BriefingVariant
 from ai_briefing.domain.records import Source
 from ai_briefing.editorial.process import Settings, assess, fetch_bodies, screen
+from ai_briefing.feedback import ingest as feedback
 from ai_briefing.llm.client import ModelClient
 from ai_briefing.runtime.logs import JsonLog
 from ai_briefing.sources.collect import collect
@@ -42,7 +49,21 @@ from ai_briefing.storage.retention import purge
 
 STAGES = ("collect", "screen", "fetch-bodies", "assess", "briefing", "export", "purge")
 BASELINE = "baseline"
-STAGES_WITH_BASELINE = (*STAGES[:-1], BASELINE, STAGES[-1])
+FEEDBACK = "feedback"
+SAFE_FILE_NAME = re.compile(r"[A-Za-z0-9._-]{1,80}")
+
+
+def stage_names(*, with_feedback: bool = False, with_baseline: bool = False) -> tuple[str, ...]:
+    """The day's stages in order, with the optional ones that were asked for."""
+    names = list(STAGES)
+    if with_feedback:
+        names.insert(1, FEEDBACK)  # after collection, before processing
+    if with_baseline:
+        names.insert(-1, BASELINE)  # after the export, before the purge
+    return tuple(names)
+
+
+STAGES_WITH_BASELINE = stage_names(with_baseline=True)
 AFTER_FAILURE = "after-failure"
 
 
@@ -220,11 +241,14 @@ def run_day(
     export_to: Path,
     log: JsonLog,
     with_baseline: bool = False,
+    feedback_from: Path | None = None,
     clock: Callable[[], datetime] = utc_now,
 ) -> DayResult:
     """Run every stage for ``local_date``. Never raises for a stage's failure.
 
     ``with_baseline`` adds the baseline digest as a stage after the export.
+    ``feedback_from`` is the feedback directory; given one, its new events are stored as
+    a stage after collection.
     """
     day = local_date.isoformat()
     result = DayResult(day=day)
@@ -269,6 +293,31 @@ def run_day(
             clock=clock,
         )
         return outcome.counts, outcome.ran
+
+    def hearing() -> tuple[Mapping[str, int], bool]:
+        # What readers said. Whatever goes wrong here, the day's briefing is not at
+        # stake: it is logged by kind and counted, and is never a failed stage.
+        def rejected(name: str, reason: str) -> None:
+            # A file name is whatever was put in the directory; only a plain one is logged.
+            shown = name if SAFE_FILE_NAME.fullmatch(name) else "(unusual name)"
+            log.event("feedback.rejected", day=day, file=shown, reason=reason)
+
+        if feedback_from is None:  # pragma: no cover - the stage is not listed without one
+            return {}, False
+        try:
+            outcome = feedback.ingest(
+                engine,
+                feedback_from,
+                day=day,
+                application_version=application_version,
+                configuration_hash=configuration_hash,
+                on_rejected=rejected,
+                clock=clock,
+            )
+        except Exception as error:
+            log.event("feedback.failed", day=day, error_class=type(error).__name__)
+            return {"stored": 0, "failed": 1}, True
+        return outcome.counts, bool(outcome.counts.get("stored"))
 
     def screening() -> tuple[Mapping[str, int], bool]:
         outcome = screen(engine, catalogue, client, settings(), clock=clock)
@@ -352,9 +401,12 @@ def run_day(
         return outcome.counts, outcome.ran
 
     runs = [collecting, screening, fetching, assessing, composing, exporting, purging]
+    if feedback_from is not None:
+        runs.insert(1, hearing)
     if with_baseline:
         runs.insert(-1, comparing)
-    for name, run in zip(STAGES_WITH_BASELINE if with_baseline else STAGES, runs, strict=True):
+    names = stage_names(with_feedback=feedback_from is not None, with_baseline=with_baseline)
+    for name, run in zip(names, runs, strict=True):
         stage(name, run)
     log.event(
         "day.done",

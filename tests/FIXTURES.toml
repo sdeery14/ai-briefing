@@ -101,3 +101,41 @@ note = "A made-up milestone and its issues, in the shape the GitHub API returns,
 files = [
     "tests/tooling/fixtures/round/milestone_m1.json",
 ]
+
+[[fixtures]]
+origin = "synthetic"
+licence = "Apache-2.0"
+note = "Feedback events written by hand to exercise the feedback_event.v1 contract, and the list of which are valid. Every identifier and note in them is invented."
+files = [
+    "tests/contracts/feedback_event_v1/invalid/a_value_field_is_not_part_of_v1.json",
+    "tests/contracts/feedback_event_v1/invalid/briefing_id_with_spaces.json",
+    "tests/contracts/feedback_event_v1/invalid/empty_note.json",
+    "tests/contracts/feedback_event_v1/invalid/event_id_too_long.json",
+    "tests/contracts/feedback_event_v1/invalid/event_id_with_a_path.json",
+    "tests/contracts/feedback_event_v1/invalid/missed_without_a_note.json",
+    "tests/contracts/feedback_event_v1/invalid/missing_briefing_id.json",
+    "tests/contracts/feedback_event_v1/invalid/missing_event_id.json",
+    "tests/contracts/feedback_event_v1/invalid/missing_kind.json",
+    "tests/contracts/feedback_event_v1/invalid/missing_recorded_at.json",
+    "tests/contracts/feedback_event_v1/invalid/missing_schema_version.json",
+    "tests/contracts/feedback_event_v1/invalid/note_not_text.json",
+    "tests/contracts/feedback_event_v1/invalid/note_too_long.json",
+    "tests/contracts/feedback_event_v1/invalid/note_without_a_note.json",
+    "tests/contracts/feedback_event_v1/invalid/overhyped_without_an_item.json",
+    "tests/contracts/feedback_event_v1/invalid/recorded_at_not_a_time.json",
+    "tests/contracts/feedback_event_v1/invalid/recorded_at_not_utc.json",
+    "tests/contracts/feedback_event_v1/invalid/unknown_field.json",
+    "tests/contracts/feedback_event_v1/invalid/unknown_kind.json",
+    "tests/contracts/feedback_event_v1/invalid/useful_without_an_item.json",
+    "tests/contracts/feedback_event_v1/invalid/wrong_schema_version.json",
+    "tests/contracts/feedback_event_v1/manifest.json",
+    "tests/contracts/feedback_event_v1/valid/fractional_seconds.json",
+    "tests/contracts/feedback_event_v1/valid/missed.json",
+    "tests/contracts/feedback_event_v1/valid/not_useful.json",
+    "tests/contracts/feedback_event_v1/valid/note_at_the_limit.json",
+    "tests/contracts/feedback_event_v1/valid/note_on_an_item.json",
+    "tests/contracts/feedback_event_v1/valid/note_on_the_briefing.json",
+    "tests/contracts/feedback_event_v1/valid/note_with_markup.json",
+    "tests/contracts/feedback_event_v1/valid/overhyped.json",
+    "tests/contracts/feedback_event_v1/valid/useful.json",
+]

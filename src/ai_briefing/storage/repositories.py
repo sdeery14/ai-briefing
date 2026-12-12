@@ -37,6 +37,7 @@ from ai_briefing.domain.records import (
     EditorialAssessment,
     EditorialDecision,
     EvidenceItem,
+    FeedbackEvent,
     JobRun,
     LLMCall,
     Record,
@@ -120,6 +121,7 @@ _STORED: dict[
     Briefing: (schema.briefings, _columns, dict),
     BriefingItem: (schema.briefing_items, _columns, dict),
     ComparisonJudgment: (schema.comparison_judgments, _columns, dict),
+    FeedbackEvent: (schema.feedback_events, _columns, dict),
     LLMCall: (schema.llm_calls, _columns, _call_from_row),
     JobRun: (schema.job_runs, _columns, _job_from_row),
 }

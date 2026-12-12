@@ -59,7 +59,7 @@ sudo chmod 755 /srv/ai-briefing/export /srv/ai-briefing/feedback
 |---|---|---|---|
 | data | read-write | no access | Holds the database and private article text. Mode 700. |
 | export | read-write | mounts it **read-only** | Holds one file, the current briefing. |
-| feedback | read-only | writes it | Owned by whichever user the consumer writes as. Empty until feedback is built. |
+| feedback | read-only | writes it | Owned by whichever user the consumer writes as. The daily run reads new feedback events from it ([consumer guide](../integration/home-assistant-consumer.md#feedback)); it stays empty until the consumer's feedback page exists. |
 | snapshots | read-write (backup job only) | no access | Not inside the data directory; on a different disk where possible. |
 
 ## 3. Install the Compose file and the environment file

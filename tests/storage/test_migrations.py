@@ -19,8 +19,9 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 MIGRATIONS = REPO_ROOT / "migrations"
 FIRST = "0001_first_schema"
 SECOND = "0002_screening_decisions"
-HEAD = "0003_comparison_judgments"
-REVISIONS = (FIRST, SECOND, HEAD)
+THIRD = "0003_comparison_judgments"
+HEAD = "0004_feedback_events"
+REVISIONS = (FIRST, SECOND, THIRD, HEAD)
 
 
 def tables(engine: Engine) -> set[str]:
@@ -93,9 +94,12 @@ def test_each_migration_can_be_undone_one_step_at_a_time(empty_engine: Engine) -
         assert database.current_revision(empty_engine) == revision
     assert "screening_decisions" not in tables(empty_engine)
     assert "comparison_judgments" not in tables(empty_engine)
+    assert "feedback_events" not in tables(empty_engine)
     assert "source_documents" in tables(empty_engine)
     assert not [
-        name for name in triggers(empty_engine) if name.startswith(("screening_", "comparison_"))
+        name
+        for name in triggers(empty_engine)
+        if name.startswith(("screening_", "comparison_", "feedback_"))
     ]
     database.upgrade(empty_engine)
     assert database.current_revision(empty_engine) == HEAD

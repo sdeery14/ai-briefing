@@ -1,0 +1,9 @@
+{
+  "schema_version": "feedback_event.v1",
+  "event_id": "e-note-item",
+  "briefing_id": "b-2026-11-19-1",
+  "item_id": "i4",
+  "kind": "note",
+  "recorded_at": "2026-11-19T07:42:10Z",
+  "note": "Worth following up."
+}

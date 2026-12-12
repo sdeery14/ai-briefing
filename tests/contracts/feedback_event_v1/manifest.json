@@ -1,0 +1,149 @@
+{
+  "_comment": "Example documents for feedback_event.v1. All content is synthetic and written for this project; it may be reused under the repository's Apache-2.0 licence. 'at' is the JSON pointer of the failing value and 'keyword' the schema rule it breaks. A valid document is still refused by AI Briefing if its briefing_id or item_id is not one it produced, or if its file is not named <event_id>.json.",
+  "schema": "schemas/feedback_event.v1.schema.json",
+  "valid": [
+    {
+      "file": "valid/useful.json",
+      "shows": "An item was useful."
+    },
+    {
+      "file": "valid/not_useful.json",
+      "shows": "An item was not useful."
+    },
+    {
+      "file": "valid/overhyped.json",
+      "shows": "An item claimed more than its evidence. A note may be added to any kind."
+    },
+    {
+      "file": "valid/missed.json",
+      "shows": "Something that mattered was not in the briefing. No item; the note says what."
+    },
+    {
+      "file": "valid/note_on_the_briefing.json",
+      "shows": "A remark about the briefing as a whole."
+    },
+    {
+      "file": "valid/note_on_an_item.json",
+      "shows": "A remark about one item, here a watch item."
+    },
+    {
+      "file": "valid/note_at_the_limit.json",
+      "shows": "The longest note allowed: 2000 characters."
+    },
+    {
+      "file": "valid/note_with_markup.json",
+      "shows": "A note is the reader's own text. Markup in it is data: store it, escape it wherever it is shown, never pass it to a model."
+    },
+    {
+      "file": "valid/fractional_seconds.json",
+      "shows": "recorded_at may carry fractions of a second."
+    }
+  ],
+  "invalid": [
+    {
+      "file": "invalid/missing_schema_version.json",
+      "at": "",
+      "keyword": "required"
+    },
+    {
+      "file": "invalid/wrong_schema_version.json",
+      "at": "/schema_version",
+      "keyword": "const"
+    },
+    {
+      "file": "invalid/missing_event_id.json",
+      "at": "",
+      "keyword": "required"
+    },
+    {
+      "file": "invalid/event_id_with_a_path.json",
+      "at": "/event_id",
+      "keyword": "pattern"
+    },
+    {
+      "file": "invalid/event_id_too_long.json",
+      "at": "/event_id",
+      "keyword": "maxLength"
+    },
+    {
+      "file": "invalid/missing_briefing_id.json",
+      "at": "",
+      "keyword": "required"
+    },
+    {
+      "file": "invalid/briefing_id_with_spaces.json",
+      "at": "/briefing_id",
+      "keyword": "pattern"
+    },
+    {
+      "file": "invalid/unknown_kind.json",
+      "at": "/kind",
+      "keyword": "enum"
+    },
+    {
+      "file": "invalid/missing_kind.json",
+      "at": "",
+      "keyword": "required"
+    },
+    {
+      "file": "invalid/useful_without_an_item.json",
+      "at": "",
+      "keyword": "required"
+    },
+    {
+      "file": "invalid/overhyped_without_an_item.json",
+      "at": "",
+      "keyword": "required"
+    },
+    {
+      "file": "invalid/missed_without_a_note.json",
+      "at": "",
+      "keyword": "required"
+    },
+    {
+      "file": "invalid/note_without_a_note.json",
+      "at": "",
+      "keyword": "required"
+    },
+    {
+      "file": "invalid/empty_note.json",
+      "at": "/note",
+      "keyword": "minLength"
+    },
+    {
+      "file": "invalid/note_too_long.json",
+      "at": "/note",
+      "keyword": "maxLength"
+    },
+    {
+      "file": "invalid/note_not_text.json",
+      "at": "/note",
+      "keyword": "type"
+    },
+    {
+      "file": "invalid/recorded_at_not_utc.json",
+      "at": "/recorded_at",
+      "keyword": "pattern"
+    },
+    {
+      "file": "invalid/recorded_at_not_a_time.json",
+      "at": "/recorded_at",
+      "keyword": "format"
+    },
+    {
+      "file": "invalid/missing_recorded_at.json",
+      "at": "",
+      "keyword": "required"
+    },
+    {
+      "file": "invalid/unknown_field.json",
+      "at": "",
+      "keyword": "additionalProperties"
+    },
+    {
+      "file": "invalid/a_value_field_is_not_part_of_v1.json",
+      "at": "",
+      "keyword": "additionalProperties"
+    }
+  ]
+}

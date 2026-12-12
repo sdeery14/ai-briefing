@@ -1,0 +1,9 @@
+{
+  "schema_version": "feedback_event.v1",
+  "event_id": "e-overhyped",
+  "briefing_id": "b-2026-11-19-1",
+  "item_id": "i1",
+  "kind": "overhyped",
+  "recorded_at": "2026-11-19T07:42:10Z",
+  "note": "The benchmark is the vendor's own."
+}
